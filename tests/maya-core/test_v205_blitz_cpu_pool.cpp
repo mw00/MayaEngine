@@ -860,7 +860,7 @@ void test_two_bank_async_pcie_dma_split() {
         CHECK(all_zero, "GPU prefill plan clears cpu_only_mask so GPU runs all picks");
     }
 
-    // Verify contended T=1 / low-reuse decode keeps cold RAM experts on CPU while prefill stays on GPU.
+    // Verify contended decode keeps cold RAM experts on CPU until RAM DMA-stage hits are cached; prefill stays on GPU.
     {
         maya::policy::CpuVsPcieSplitCosts cont_det = det_costs;
         cont_det.cpu_expert_ms     = 0.30;
@@ -871,16 +871,16 @@ void test_two_bank_async_pcie_dma_split() {
         std::vector<uint8_t> low_reuse_mask;
         const bool lr_split = pool.plan_cpu_vs_pcie_split(gid, h_sel.data(), h_sel.size(), static_cast<uint32_t>(T),
                                                           low_reuse_mask);
-        CHECK(!lr_split, "contended low-reuse decode (avg_rows <= 1) stays on CpuRamExpertLane");
+        CHECK(!lr_split, "contended decode with an empty RAM stage cache stays on CpuRamExpertLane");
 
-        // Repeating the same RAM experts across 2 tokens gives avg_rows > 1 -> allows hybrid split.
+        // Repeating the same RAM experts across 2 tokens still leaves the RAM DMA-stage cache empty.
         std::vector<int32_t> h_sel_reuse = {0, 2, 3, 4, 1, 2, 3, 4};
         std::vector<uint8_t> reuse_mask;
         cont_det.cpu_expert_ms = 1.00;
         pool.set_pcie_split_costs_for_test(cont_det);
         const bool r_split = pool.plan_cpu_vs_pcie_split(gid, h_sel_reuse.data(), h_sel_reuse.size(),
                                                          static_cast<uint32_t>(T), reuse_mask);
-        CHECK(r_split, "multi-row reuse (avg_rows > 1) still allows hybrid PCIe+CPU split");
+        CHECK(!r_split, "contended decode stays on CPU when RAM stage cache is still empty");
 
         std::vector<uint8_t> pf_mask;
         const bool pf_split = pool.plan_cpu_vs_pcie_split(gid, h_sel.data(), h_sel.size(), 32u, pf_mask);

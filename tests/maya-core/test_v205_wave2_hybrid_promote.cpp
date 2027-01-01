@@ -764,7 +764,7 @@ void test_lazy_decay_and_async_promotion() {
         pool.finalize(ops, 0, launch, 0ull, "", 4ull * eb, 12ull * eb);
         CHECK(pool.pre_reserve_dma_stage_banks(ops, launch), "pre_reserve_dma_stage_banks must succeed");
 
-        // Verify T=1 DMA split gate: k_ram < 4 stays on CPU, k_ram >= 4 with fast PCIe routes to GPU.
+        // Verify T=1 DMA split gate: with fast PCIe, v2.0.5 2-engine overlap splits even small RAM sets when profitable.
         {
             maya::policy::CpuVsPcieSplitCosts fast_pcie{};
             fast_pcie.calibrated     = true;
@@ -776,7 +776,7 @@ void test_lazy_decay_and_async_promotion() {
             std::vector<int32_t> sel_small = {0, 1, 10, 11};  // only 2 RAM experts
             std::vector<uint8_t> mask_small;
             const bool split_small = pool.plan_cpu_vs_pcie_split(gid, sel_small.data(), sel_small.size(), 1u, mask_small);
-            CHECK(!split_small, "T=1 with <4 RAM experts must not split over PCIe");
+            CHECK(split_small, "T=1 with 2 RAM experts and fast PCIe splits for 2-engine overlap");
 
             std::vector<int32_t> sel_big = {10, 11, 12, 13};  // 4 RAM experts, pcie+gpu < cpu
             std::vector<uint8_t> mask_big;
