@@ -512,6 +512,20 @@ void run_cuda_hip_suite(bool do_bench) {
         std::printf("[PASS] DSA pf parity T=%2d pos0=%2d H=%2d KVH=%d D=%3d fmt=%d: max_err=%.3e\n",
                     tc.T, tc.pos0, tc.H, tc.KVH, tc.D, tc.kv_fmt, err);
         require(err <= 1.5e-3f, "DSA pf error exceeded 1.5e-3");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (tc.kv_fmt == 3 && tc.KVH == 1 && tc.D == 256) {
+            std::vector<float> baseline(ref_o.size());
+            q4g_nc_ext(st, a);
+            Q4G_CHECK(Q4G(StreamSynchronize)(st));
+            dout.download(baseline.data(), baseline.size() * 4);
+            dout.zero();
+            a.slot = 2;
+            q4g_nc_ext(st, a);
+            Q4G_CHECK(Q4G(StreamSynchronize)(st));
+            dout.download(got_o.data(), got_o.size() * 4);
+            require(got_o == baseline, "microbatch Q8 attention differs from the generic kernel");
+        }
+#endif
     }
 
     // 3. DSA Split-KV Decode/Verify Parity (T=1, 4; dense & sparse sel_idx; kv_fmt=0/1/3; D=128/256)

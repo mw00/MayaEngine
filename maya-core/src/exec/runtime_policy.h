@@ -1327,6 +1327,18 @@ inline CpuVsPcieSplitResult compute_cpu_vs_pcie_split(const CpuVsPcieSplitCosts 
     return res;
 }
 
+// A long step can trip the adaptive 10 s cutoff and throttle the rest of the prompt.
+inline int64_t nc_prefill_chunk(int64_t chunk, int64_t pos, bool busy) noexcept {
+    return std::min<int64_t>(chunk, pos >= 98304 ? 4096 : (busy || pos >= 20480) ? 8192 : 20480);
+}
+
+inline int64_t nc_prefill_step(int64_t done, int64_t take) noexcept {
+    // A restore point inside a 2048-token reference chunk must not move the later boundaries.
+    if (done % 2048 != 0) return std::min<int64_t>(take, 2048 - done % 2048);
+    // A single trailing token goes through run_stage_t1, not the prefill kernel.
+    return take > 2048 && take % 2048 == 1 ? take - 1 : take;
+}
+
 // Adaptive prefill sub-chunking for CPU-spilled or disk-ring-constrained prefill (#2495):
 // when the previous chunk exceeded 10 s, scales the next chunk down to 128 tokens (or 64 tokens
 // when > 20 s) so PP progress events emit regularly and never hit the 300 s inactivity timeout.

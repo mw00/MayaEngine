@@ -1029,6 +1029,7 @@ public:
                     const float *xt = a.x + static_cast<size_t>(t) * n_in;
                     for (int32_t k = 0; k < a.top_k; ++k) {
                         const int32_t eid = a.sel_idx[static_cast<size_t>(t) * a.top_k + k];
+                        if (eid < 0) continue; // DMA batches mask experts assigned to a different pass.
                         const uint8_t *ep = a.w_d.experts ? a.w_d.experts[eid]
                                                           : (base + static_cast<size_t>(eid) * a.w_d.expert_stride);
                         const float *w = reinterpret_cast<const float *>(ep);
@@ -1064,6 +1065,7 @@ public:
                     std::fill(ot, ot + n_out, 0.0f);
                     for (int32_t k = 0; k < a.top_k; ++k) {
                         const int32_t eid = a.sel_idx[static_cast<size_t>(t) * a.top_k + k];
+                        if (eid < 0) continue;
                         const float wt    = a.scores[static_cast<size_t>(t) * a.top_k + k];
                         const float *ht   = a.x + (static_cast<size_t>(t) * a.top_k + k) * n_in;
                         const uint8_t *ep = a.w_d.experts ? a.w_d.experts[eid]
@@ -1947,6 +1949,75 @@ void test_tp_primitives_and_graphs() {
 // Suite 4: End-to-End Live gpu_model + make_module_backend Across All In-Scope
 //          Models at TP=2, 3, 4, 8 (Parity vs TP=1, DFly2.1 Guard, split_summary_)
 // =============================================================================
+
+void test_nc_four_stage_prefill() {
+    using namespace maya::e2e;
+    ScopedTempDir tmp("maya_nc_pipeline");
+    const auto path = tmp.file("nc.gguf");
+    const auto dims = maya_test_prod::write_compact_prod_model_gguf(path, "nemochonk", kVocab, false, false, "", 8);
+    auto src = maya::loader::gguf_source::open(path);
+    auto files = maya::loader::make_model_files(*src);
+    auto reg = maya::loader::builtin_registry({});
+    maya_file_view view{};
+    view.struct_size = sizeof view;
+    view.format = "gguf";
+    view.architecture = src->architecture().c_str();
+    auto mod = reg.select(view);
+    auto inst = maya::loader::create(mod, nullptr, &files->files);
+    auto geom = maya::loader::read_geometry(*src);
+    maya::loader::role_binder binder(*src, dims.n_layer);
+    require(binder.bind(mod, inst.get(), geom) == 0, "bind NemoChonk");
+    const std::vector<int> devs{0, 1, 2, 3};
+    HostMultiGpuDev ops(devs);
+    std::vector<std::unique_ptr<gpu_model>> models;
+    std::vector<gpu_model *> stages;
+    for (int i : devs) {
+        auto &st = models.emplace_back(std::make_unique<gpu_model>(
+            mod, inst.get(), *src, binder, dims.n_layer, geom, ops, i, false));
+        st->set_layer_range(2 * i, 2 * i + 2, i == 0, i == 3);
+        // HostMultiGpuDev implements attention on FP32 rows only.
+        st->set_kv_format(MAYA_KV_F32);
+        stages.push_back(st.get());
+    }
+    std::vector<uint32_t> ids(2113);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = i % kVocab;
+    std::vector<float> expected, actual;
+    multi_stage_exec_options opt{};
+    opt.pipeline_chunk = 1024;
+    multi_stage_exec_stats stats{};
+    run_multistage_step(ops, stages, devs, ids.data(), 2113, false, true, nullptr, &actual, opt, &stats);
+    require(stats.events_recorded == 12 && stats.half_a_tokens == 1056 && stats.half_b_tokens == 1057,
+            "four slices across three links with a 32 + 33 tail");
+    for (auto *st : stages) {
+        require(st->position() == ids.size(), "wrong stage position");
+        st->reset();
+    }
+    const auto bytes = stages[2]->stats().device_bytes_allocated;
+    run_multistage_step(ops, stages, devs, ids.data(), 2048, false, false, nullptr, nullptr, opt);
+    require(stages[2]->stats().device_bytes_allocated <= bytes, "2048-token tail grew scratch");
+    for (auto *st : stages) st->reset();
+    run_multistage_step(ops, stages, devs, ids.data(), 2048, false, false, nullptr, nullptr);
+    run_multistage_step(ops, stages, devs, ids.data() + 2048, 65, false, true, nullptr, &expected);
+    require_logits_parity(actual, expected, kVocab, 1e-6, "NemoChonk four-stage prefill");
+
+    // Growing a transfer buffer with no spare VRAM forces a late expert eviction.
+    for (auto *st : stages) st->reset();
+    auto *tight = stages[2];
+    tight->set_device_memory_budget(tight->device_memory_ledger().total_allocated_bytes());
+    tight->stage_xfer_ptr(1, 1040);
+    tight->clear_device_memory_budget();
+    require(tight->has_offloaded_experts(), "transfer buffer should evict experts");
+    actual.clear();
+    bool retry = false;
+    opt.nc_retry = &retry;
+    run_multistage_step(ops, stages, devs, ids.data(), 2113, false, true, nullptr, &actual, opt, &stats);
+    require(retry && !stats.events_recorded && actual.empty(), "append must retry after eviction");
+    for (auto *st : stages) require(st->position() == 0, "retry advanced a stage");
+    opt.nc_retry = nullptr;
+    run_multistage_step(ops, stages, devs, ids.data(), 2113, false, true, nullptr, &actual, opt, &stats);
+    require(!stats.used_ping_pong && stats.half_a_tokens == 2113, "offload must bound sequential steps");
+    require(has_nonzero_signal(actual, kVocab), "offload lost final logits");
+}
 
 void test_live_gpu_model_and_module_backend() {
     using namespace maya::exec;
@@ -4804,6 +4875,7 @@ int main() {
         test_scope_and_planner();
         test_allreduce_transports_and_fallback();
         test_tp_primitives_and_graphs();
+        test_nc_four_stage_prefill();
         test_live_gpu_model_and_module_backend();
         test_track_n3_matrix();
         std::cout << "=== H21 TP Live Wiring: ALL PASS ===\n";

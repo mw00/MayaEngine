@@ -111,6 +111,7 @@ struct backend_info {
     int32_t     verify_window        = 0;      // max inputs of one on-device verify-window append (0: none)
     bool        fast_greedy_argmax   = false;  // append() can return exact greedy argmax IDs without copying full logits
     int32_t     parallel_draft_block = 0;      // parallel block drafter max drafts (e.g. DFly2.1=7; 0: autoregressive)
+    bool        nc_microbatch       = false;  // four-stage NemoChonk prefill, resolved by the backend
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.

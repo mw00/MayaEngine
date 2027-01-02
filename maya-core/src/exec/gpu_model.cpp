@@ -22620,7 +22620,7 @@ struct gpu_model::impl {
     void emit_nc_step(uint32_t count, const uint32_t *tokens_host, const int32_t *d_tok_ptr,
                       const int32_t *d_pos_ptr, uint32_t pos0_val, bool with_argmax,
                       bool all_logits = false, bool record_window = false, uint32_t xfer_slot = 0u,
-                      const float *embd_override = nullptr) {
+                      const float *embd_override = nullptr, bool microbatch = false) {
         T = count;
         const uint32_t WR   = nc_cfg_.wide_residual_streams;
         const auto [lo, hi] = stage_bounds(n_layer);
@@ -23208,7 +23208,7 @@ struct gpu_model::impl {
                 {
                     q4a_nc a{};
                     a.op         = q4_nc_dsa_attn;
-                    a.slot       = (!repeatable_ && launch_.mode.fast) ? 1 : 0;
+                    a.slot       = (!repeatable_ && launch_.mode.fast) ? (microbatch ? 2 : 1) : 0;
                     a.T          = static_cast<int32_t>(T);
                     a.H          = static_cast<int32_t>(H);
                     a.KVH        = static_cast<int32_t>(KVH);
@@ -47480,7 +47480,7 @@ struct gpu_model::impl {
     }
 
     void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false,
-                            bool need_all_logits = false) {
+                            bool need_all_logits = false, uint32_t slice = 0) {
         require_not_poisoned("prepare_stage_step");
         if (!tokens || count == 0) throw std::runtime_error("gpu_model: empty stage input");
         const uint32_t kMaxPos = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
@@ -47497,7 +47497,8 @@ struct gpu_model::impl {
             for (uint32_t t = 0; t < count; ++t) {
                 if (tokens[t] >= V) throw std::runtime_error("gpu_model(nc): token id out of range");
             }
-            preload_nc_weights_and_buffers(position + count, count);
+            // KV covers the entire step, but only one slice is live in the stage's compute scratch.
+            preload_nc_weights_and_buffers(position + count, slice ? slice : count);
         } else if (glm53_real_) {
             for (uint32_t t = 0; t < count; ++t) {
                 if (tokens[t] >= V) throw std::runtime_error("gpu_model(glm53): token id out of range");
@@ -48404,7 +48405,7 @@ struct gpu_model::impl {
 
     void run_stage_prefill_slice(const uint32_t *tokens, uint32_t count, uint32_t eg_row_offset,
                                  uint32_t eg_total_rows, uint32_t xfer_slot, bool emit_head_logits,
-                                 std::vector<float> *logits_out) {
+                                 std::vector<float> *logits_out, bool nc_microbatch) {
         require_not_poisoned("run_stage_prefill_slice");
         require_no_pending_split_step("run_stage_prefill_slice");
         if (!tokens || count == 0u) throw std::runtime_error("gpu_model: empty prefill slice");
@@ -48442,7 +48443,7 @@ struct gpu_model::impl {
             }
         }
         const uint32_t pos0 = position;
-        if (nc_real_) emit_nc_step(count, tokens, nullptr, nullptr, pos0, false, false, false, xfer_slot);
+        if (nc_real_) emit_nc_step(count, tokens, nullptr, nullptr, pos0, false, false, false, xfer_slot, nullptr, nc_microbatch);
         else if (glm53_real_) emit_glm53_step(count, tokens, nullptr, nullptr, pos0, false, false, false, xfer_slot);
         else if (ds4_real_) emit_ds4_step(count, tokens, nullptr, nullptr, pos0, false, false, eg_row_offset, eg_total_rows, xfer_slot);
         else if (hy4_real_) emit_hy4_step(count, tokens, nullptr, nullptr, pos0, false, false, eg_row_offset, eg_total_rows, xfer_slot);
@@ -59728,9 +59729,9 @@ void gpu_model::compute_tp_head_argmax(const float *d_hidden_normed, float &loca
     impl_->compute_tp_head_argmax(d_hidden_normed, local_max_val, local_best_id);
 }
 void gpu_model::prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish,
-                                   bool need_all_logits) {
+                                   bool need_all_logits, uint32_t slice) {
     impl_->require_model_usable("prepare_stage_step");
-    impl_->prepare_stage_step(tokens, count, bind_tp_finish, need_all_logits);
+    impl_->prepare_stage_step(tokens, count, bind_tp_finish, need_all_logits, slice);
 }
 void gpu_model::run_stage_t1(uint32_t token, bool want_argmax, bool want_logits, uint32_t *argmax_out,
                              std::vector<float> *logits_out) {
@@ -59743,10 +59744,10 @@ void gpu_model::run_stage_prefill(const uint32_t *tokens, uint32_t count, std::v
 }
 void gpu_model::run_stage_prefill_slice(const uint32_t *tokens, uint32_t count, uint32_t eg_row_offset,
                                         uint32_t eg_total_rows, uint32_t xfer_slot, bool emit_head_logits,
-                                        std::vector<float> *logits_out) {
+                                        std::vector<float> *logits_out, bool nc_microbatch) {
     impl_->require_model_usable("run_stage_prefill_slice");
     impl_->run_stage_prefill_slice(tokens, count, eg_row_offset, eg_total_rows, xfer_slot, emit_head_logits,
-                                   logits_out);
+                                   logits_out, nc_microbatch);
 }
 void gpu_model::run_stage_head(uint32_t count, bool want_argmax, bool want_logits, uint32_t *argmax_out,
                                std::vector<float> *logits_out) {
@@ -59938,6 +59939,7 @@ int32_t gpu_model::draft_mtp(uint32_t last_token, int32_t n_max, float p_min,
 void *gpu_model::stage_stream_ptr() const { return impl_->stage_stream_ptr(); }
 size_t gpu_model::stage_stream_row_bytes() const { return impl_->stage_stream_row_bytes(); }
 bool gpu_model::is_ds4_real() const { return impl_->ds4_real_; }
+bool gpu_model::is_nc_real() const { return impl_->nc_real_; }
 bool gpu_model::is_glm53_real() const { return impl_->glm53_real_; }
 bool gpu_model::has_offloaded_experts() const {
     return impl_->expert_pool_.is_finalized() &&
@@ -61050,6 +61052,25 @@ void run_multistage_step(q4_dev_ops &ops,
             static_cast<uint32_t>(std::min<uint64_t>(need_u64, static_cast<uint64_t>(UINT32_MAX)));
         agree_ds4_multistage_kv_format(stages, need_clamped);
     }
+    const auto run_bounded_steps = [&](uint32_t limit, const multi_stage_exec_options &sub_opt) {
+        multi_stage_exec_stats total{};
+        for (uint32_t off = 0u; off < count; off += limit) {
+            const uint32_t take = std::min(limit, count - off);
+            const bool last = off + take == count;
+            multi_stage_exec_stats sub{};
+            run_multistage_step(ops, stages, stage_devs, tokens + off, take, last && want_argmax, last && want_logits,
+                                last ? argmax_out : nullptr, last ? logits_out : nullptr, sub_opt, exec_stats ? &sub : nullptr);
+            if (exec_stats) {
+                total.used_ping_pong |= sub.used_ping_pong;
+                total.half_a_tokens += sub.half_a_tokens;
+                total.half_b_tokens += sub.half_b_tokens;
+                total.events_recorded += sub.events_recorded;
+                total.yoco_kv_slices_staged += sub.yoco_kv_slices_staged;
+                total.yoco_kv_bytes_staged += sub.yoco_kv_bytes_staged;
+            }
+        }
+        if (exec_stats) *exec_stats = total;
+    };
     // Enforce DS4 EXL3 effective scratch chunk bound on plain multi-stage pipelines (without active TP)
     // BEFORE prepare_stage_step allocates full-count scratch buffers on any stage!
     if (count > 1u && stages.front()->is_ds4_real()) {
@@ -61071,29 +61092,7 @@ void run_multistage_step(q4_dev_ops &ops,
                 }
                 if (vfn) vfn(tokens, count);
             }
-            multi_stage_exec_stats agg_stats{};
-            for (uint32_t off = 0u; off < count; off += min_eff_chunk) {
-                const uint32_t take = std::min<uint32_t>(min_eff_chunk, count - off);
-                const bool is_last  = (off + take >= count);
-                multi_stage_exec_stats sub_stats{};
-                run_multistage_step(
-                    ops, stages, stage_devs, tokens + off, take,
-                    is_last ? want_argmax : false,
-                    is_last ? want_logits : false,
-                    is_last ? argmax_out : nullptr,
-                    is_last ? logits_out : nullptr,
-                    opt, exec_stats ? &sub_stats : nullptr);
-                if (exec_stats) {
-                    if (sub_stats.used_ping_pong) agg_stats.used_ping_pong = true;
-                    agg_stats.half_a_tokens         += sub_stats.half_a_tokens;
-                    agg_stats.half_b_tokens         += sub_stats.half_b_tokens;
-                    agg_stats.events_recorded       += sub_stats.events_recorded;
-                    agg_stats.yoco_kv_slices_staged += sub_stats.yoco_kv_slices_staged;
-                    agg_stats.yoco_kv_bytes_staged  += sub_stats.yoco_kv_bytes_staged;
-                }
-            }
-            if (exec_stats) *exec_stats = agg_stats;
-            return;
+            return run_bounded_steps(min_eff_chunk, opt);
         }
     }
     // Cap multi-stage GLM-5.3 prefill chunks to <=2048 tokens (matching single-GPU forward()) so
@@ -61191,31 +61190,9 @@ void run_multistage_step(q4_dev_ops &ops,
                     throw;
                 }
             }
-            multi_stage_exec_stats agg_stats{};
-            for (uint32_t off = 0u; off < count; off += eff_chunk) {
-                const uint32_t take = std::min<uint32_t>(eff_chunk, count - off);
-                const bool is_last  = (off + take >= count);
-                multi_stage_exec_stats sub_stats{};
-                multi_stage_exec_options sub_opt = opt;
-                sub_opt.pipeline_chunk = eff_chunk;
-                run_multistage_step(
-                    ops, stages, stage_devs, tokens + off, take,
-                    is_last ? want_argmax : false,
-                    is_last ? want_logits : false,
-                    is_last ? argmax_out : nullptr,
-                    is_last ? logits_out : nullptr,
-                    sub_opt, exec_stats ? &sub_stats : nullptr);
-                if (exec_stats) {
-                    if (sub_stats.used_ping_pong) agg_stats.used_ping_pong = true;
-                    agg_stats.half_a_tokens         += sub_stats.half_a_tokens;
-                    agg_stats.half_b_tokens         += sub_stats.half_b_tokens;
-                    agg_stats.events_recorded       += sub_stats.events_recorded;
-                    agg_stats.yoco_kv_slices_staged += sub_stats.yoco_kv_slices_staged;
-                    agg_stats.yoco_kv_bytes_staged  += sub_stats.yoco_kv_bytes_staged;
-                }
-            }
-            if (exec_stats) *exec_stats = agg_stats;
-            return;
+            multi_stage_exec_options sub_opt = opt;
+            sub_opt.pipeline_chunk = eff_chunk;
+            return run_bounded_steps(eff_chunk, sub_opt);
         }
     }
     auto recover_multistage_group = [&]() noexcept {
@@ -61240,28 +61217,37 @@ void run_multistage_step(q4_dev_ops &ops,
             maya::exec::parallel_gpu_cold_upload(n_stages, [&](size_t s) { stages[s]->preload_weights(); });
         }
     }
+    const bool nc_slices = opt.pipeline_chunk == 1024u && n_stages == 4u && count > 1024u &&
+                           opt.ping_pong_min_tokens == 64u && !opt.lm_head_on_lead && !want_argmax &&
+                           stages.front()->is_nc_real() && !stages.back()->has_mtp();
+    const uint32_t nc_max_slice = nc_slices ? std::min(opt.pipeline_chunk, (count + 1u) / 2u) : 0u;
+    const auto run_nc_fallback_steps = [&]() {
+        if (opt.nc_retry && count > 2048u) {
+            // Return before any stage advances so append can commit progress at each 2048 boundary.
+            *opt.nc_retry = true;
+            return;
+        }
+        multi_stage_exec_options sub_opt = opt;
+        sub_opt.pipeline_chunk = 0u;
+        return run_bounded_steps(2048u, sub_opt);
+    };
     for (gpu_model *st : stages) {
-        st->prepare_stage_step(tokens, count);
+        st->prepare_stage_step(tokens, count, false, false, nc_max_slice);
     }
 
     const bool is_ds4        = stages.front()->is_ds4_real();
     const bool head_on_lead  = opt.lm_head_on_lead && n_stages >= 2u && stages.front()->stage_holds_head() &&
                                !stages.back()->stage_holds_head();
-    bool any_stage_offloaded = false;
-    for (const gpu_model *st : stages) {
-        if (st->has_offloaded_experts()) {
-            any_stage_offloaded = true;
-            break;
-        }
-    }
+    const auto any_offloaded = [&] {
+        return std::any_of(stages.begin(), stages.end(), [](const gpu_model *st) { return st->has_offloaded_experts(); });
+    };
     maya::multigpu::half_chunk_split split =
         maya::multigpu::plan_half_chunk_split(count, static_cast<uint32_t>(n_stages), opt.ping_pong_min_tokens);
     // On hybrid stages with RAM/Disk offloaded experts, half-chunk ping-pong cannot overlap
     // (host CPU blocks per layer for RAM-expert DMA/eval), doubles total PCIe streaming bytes
     // across the 2 halves, and allocates extra 2x stage_xfer buffers that demote VRAM experts.
-    if (any_stage_offloaded) {
-        split.overlapped = false;
-    }
+    if (any_offloaded()) split.overlapped = false;
+    if (nc_slices && !split.overlapped) return run_nc_fallback_steps();
 
     LiveEventGuard ev_guard{&ops, {}};
     uint64_t total_yoco_slices = 0u;
@@ -61311,7 +61297,7 @@ void run_multistage_step(q4_dev_ops &ops,
         const uint32_t halves_off[2] = {0u, split.first};
 
         // Pre-allocate double-buffered transfer slots on helper stages before overlap begins.
-        const uint32_t max_half = std::max(halves_n[0], halves_n[1]);
+        const uint32_t max_half = nc_slices ? nc_max_slice : std::max(halves_n[0], halves_n[1]);
         for (size_t s = 1u; s < n_stages; ++s) {
             for (uint32_t slot = 0u; slot < 2u; ++slot) {
                 (void)stages[s]->stage_xfer_ptr(slot, max_half);
@@ -61370,9 +61356,45 @@ void run_multistage_step(q4_dev_ops &ops,
             const bool is_last   = (s + 1u == n_stages);
             const bool emit_logs = is_last && !head_on_lead && is_final_half && want_logits;
             stages[s]->run_stage_prefill_slice(tokens + h_off, h_count, h_off, count, slot, emit_logs,
-                                               emit_logs ? logits_out : nullptr);
+                                               emit_logs ? logits_out : nullptr, nc_slices);
         };
 
+        if (nc_slices) {
+            // Allocating transfer buffers can evict experts. Re-prepare bounded steps before any writes.
+            if (any_offloaded()) return run_nc_fallback_steps();
+            const auto offsets = maya::exec::nc_prefill_offsets(count);
+            const size_t batches = offsets.size() - 1u;
+            int ready[4]{};
+            for (size_t w = 0; w < batches + n_stages - 1; ++w) {
+                const size_t first = w < batches ? 0 : w - batches + 1;
+                const size_t last = std::min(w, n_stages - 1);
+                // Enqueue every stage before copy_peer fences the destination queue.
+                for (size_t s = first; s <= last; ++s) {
+                    const uint32_t off = offsets[w - s];
+                    const uint32_t take = offsets[w - s + 1] - off;
+                    const uint32_t slot = (w - s) & 1u;
+                    if (s == 0) {
+                        stages[0]->run_stage_prefill_slice(tokens + off, take, off, count, slot, false, nullptr, true);
+                        if (exec_stats && slot == 0) exec_stats->half_a_tokens += take;
+                    } else {
+                        consume_xfer_and_run(s, slot, ready[s], off, take, off + take == count);
+                    }
+                }
+                for (size_t s = first; s <= last && s + 1 < n_stages; ++s) {
+                    const uint32_t off = offsets[w - s];
+                    ready[s + 1] = transfer_stage_to_next(s, (w - s) & 1u, pos0 + off, offsets[w - s + 1] - off);
+                }
+            }
+            stages[0]->record_ping_pong_telemetry(1u, batches, ev_guard.events.size());
+            if (exec_stats) {
+                exec_stats->used_ping_pong = true;
+                exec_stats->half_b_tokens = count - exec_stats->half_a_tokens;
+                exec_stats->events_recorded = ev_guard.events.size();
+                exec_stats->yoco_kv_slices_staged = total_yoco_slices;
+                exec_stats->yoco_kv_bytes_staged = total_yoco_bytes;
+            }
+            return;
+        }
         // Step 1: Lead (stage 0) runs Half A (slot 0) and hands off to stage 1 asynchronously.
         stages[0]->run_stage_prefill_slice(tokens, halves_n[0], halves_off[0], count, /*xfer_slot=*/0u,
                                            /*emit_head_logits=*/false, nullptr);

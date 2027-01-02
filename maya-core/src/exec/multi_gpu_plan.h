@@ -12,6 +12,7 @@
 #include "include/maya/multi_gpu.h"
 #include "q4_dev.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -35,6 +36,19 @@ struct DeviceBudget {
 
 inline bool has_known_vram(const DeviceBudget &d) noexcept {
     return d.vram_known || d.usable_vram > 0ull;
+}
+
+// Keep the 2048-token path's kernel shapes, including both halves of a partial final chunk.
+inline std::vector<uint32_t> nc_prefill_offsets(uint32_t count) {
+    std::vector<uint32_t> offsets{0};
+    offsets.reserve(count / 1024u + 3u);
+    while (offsets.back() < count) {
+        const uint32_t start = offsets.back();
+        const auto split = maya::multigpu::plan_half_chunk_split(std::min(2048u, count - start), 4u);
+        offsets.push_back(start + split.first);
+        if (split.overlapped) offsets.push_back(start + split.total);
+    }
+    return offsets;
 }
 
 struct LayerSplitInput {
