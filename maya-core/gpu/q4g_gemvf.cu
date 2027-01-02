@@ -15,6 +15,7 @@
 // A bad launch (q4f_check) throws q4::error before anything is queued. Grid: the plan's (one tile of 16 / G rows per
 // work-group), NT = 256, the plan's group-local memory (at most 16 KB of staging plus the partial sums).
 
+#include "q4g_p4.h"
 #include "q4k_gemvf.h"
 
 #include <string>
@@ -332,6 +333,9 @@ void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int 
         }
 #endif
         if (a.w.type == q4::T_Q8_0 && !use_g2) {
+            if (q4g_p4_gemv_q8(s, &a, 1, prec)) {  // Pascal: the same bits from staged weights
+                return;
+            }
             const unsigned grid = (unsigned) ((a.w.n_out + 7) / 8);
             void (*kr2)(const q4a_mm) = nullptr;
             if (tc == 1) {
@@ -457,6 +461,9 @@ void q4g_gemv_fast_q8_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec) {
         return;
     }
 #endif
+    if (q4g_p4_gemv_q8(s, a, n, prec)) {  // Pascal: the same bits from staged weights
+        return;
+    }
     const int g0 = (a[0].w.n_out + 7) / 8;
     const int g1 = (a[1].w.n_out + 7) / 8;
     const int g2 = (n > 2) ? ((a[2].w.n_out + 7) / 8) : 0;
