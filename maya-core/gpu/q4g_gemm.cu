@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4g_gemm.cu - the CUDA / HIP / emulation entry points and launchers of the GEMM kernels (gpu/q4k_gemm.h,
@@ -18,6 +20,7 @@
 // The launchers queue the kernel on the stream and check the launch (Q4G_CHECK on the last error); a bad launch
 // (q4a_check_gemm) throws q4::error before anything is queued. NT = 256 for every path.
 
+#include "q4g_p4.h"
 #include "q4k_gemm.h"
 
 #include "q4k_mma_amd.h"
@@ -172,6 +175,9 @@ bool q4g_gemm_mma_supported() {
 void q4g_gemm(q4g_stream_t s, const q4a_mm & a) {
     q4a_check_gemm(a, "gemm");
     if (a.w.n_out == 0) {
+        return;
+    }
+    if (q4g_p4_gemm(s, a)) {  // Pascal prompts: the same bits from larger tiles
         return;
     }
     switch (a.w.type) {
