@@ -8293,9 +8293,12 @@ Q4_DEV void q4k_nc_moe_w2_part_body(const q4_item & it, unsigned char * lds, con
         if (live) {
             const bool has_r1 = (r + 1 < n_out);
             for (int u = lane; u < nb; u += 32) {
-                const float du = d_row[u];
+                const float du = q4f_ldc(d_row + u);
                 if (du == 0.0f) continue;
-                const int * const qu = q_row + 8 * u;
+                // all 8 rows read the same codes: cached loads on Pascal
+                alignas(16) int qu[8];
+                q4f_st16(qu, q4f_ldc16(q_row + 8 * u));
+                q4f_st16(qu + 4, q4f_ldc16(q_row + 8 * u + 4));
                 if constexpr (TYPE == q4::T_MXFP4) {
                     int   c[8];
                     float sc[1];
@@ -8310,7 +8313,7 @@ Q4_DEV void q4k_nc_moe_w2_part_body(const q4_item & it, unsigned char * lds, con
                     float     off = 0.0f;
                     q4k_nc_fast_decode<TYPE, true>(row_ptr + (uint64_t) (e0 / D::QK) * (uint32_t) D::BYTES, e0 % D::QK,
                                                    c, sc, off);
-                    const float su = Q::OFF ? s_row[u] : 0.0f;
+                    const float su = Q::OFF ? q4f_ldc(s_row + u) : 0.0f;
                     acc = q4_fma(du, q4f_unit_dot<Q, 1>(c, sc, off, qu, su), acc);
                 }
             }
