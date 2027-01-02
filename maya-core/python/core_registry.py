@@ -522,7 +522,7 @@ def parse_inspect_json(payload: Any) -> InspectReport:
     fmt = data.get("format")
     if not isinstance(fmt, str) or not fmt:
         raise InspectError("inspect report is missing format")
-    if fmt not in ALLOWED_FORMATS and fmt != "safetensors":
+    if fmt not in ALLOWED_FORMATS and fmt not in ("safetensors", "fitq2"):
         raise InspectError(f"unknown inspect format {fmt}")
     arch = data.get("architecture")
     if not isinstance(arch, str) or not arch:
