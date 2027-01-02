@@ -60,6 +60,7 @@ from ..chat.dialects import (
 )
 from ..chat.renderer import TemplateRenderError
 from .engine_process import (
+    EngineBusyError,
     DoneStats,
     EngineBusyError,
     EngineCrashError,
@@ -1414,6 +1415,7 @@ class ServeConfig:
     explicit_cli_context: int | None = None
     control_api_key: str | None = None
     lazy_load: bool = False
+    enable_cuda_sleep: bool = False
     mcp_config_path: str | Path | None = None
     mcp_config: Any = None
     instance_token: str | None = None
@@ -2385,6 +2387,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             self._handle_web_font(path[len("/fonts/"):])
         else:
             control_get_paths = {
+                "/sleep/status",
                 "/settings",
                 "/api/models",
                 "/api/models/leftovers",
@@ -2403,6 +2406,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 "/metrics",
             }
             api_get_handlers = {
+                "/sleep/status": self._handle_cuda_sleep_status,
                 "/v1/models": self._handle_models,
                 "/v1/maya/stream": self._handle_maya_stream_get,
                 "/settings": self._handle_settings_get,
@@ -2456,6 +2460,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         control_paths = {
+            "/sleep", "/wake",
             "/attach",
             "/settings",
             "/api/models/settings",
@@ -2541,6 +2546,8 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 return
 
         post_handlers = {
+            "/sleep": self._handle_cuda_sleep_post,
+            "/wake": self._handle_cuda_wake_post,
             "/apply-template": self._handle_apply_template,
             "/v1/chat/completions": self._handle_chat_completions,
             "/v1/maya/cancel": self._handle_maya_cancel_post,
@@ -2573,10 +2580,23 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         }
         handler = post_handlers.get(path)
         if handler is not None:
+            admitted = False
             try:
+                # Cover preprocessing/token probes and inter-round tool gaps, too.
+                if self.server.config.enable_cuda_sleep and path in inference_paths:
+                    if not self.server.supervisor.admission_gate.try_admit():
+                        self._read_request_body()
+                        self._send_openai_error(409, "engine suspended or changing state; wake before inference", "engine_busy")
+                        return
+                    admitted = True
                 handler()
+            except EngineBusyError as exc:
+                self._send_openai_error(409, str(exc), "engine_busy")
             except UnsupportedMediaTypeError as exc:
                 self._send_openai_error(415, str(exc), "unsupported_media_type")
+            finally:
+                if admitted:
+                    self.server.supervisor.admission_gate.release()
         else:
             try:
                 self._read_request_body()
@@ -2939,19 +2959,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         """Read allowlisted preview-frame asset safely without symlinks."""
         if name not in _PREVIEW_FRAME_ASSETS:
             return None
-        data = self._read_inventory_asset(name)
-        if data is not None:
-            return data
-        web_dir = self.server.web_dir
-        if web_dir is None or _is_reparse_or_symlink(web_dir):
-            return None
-        cand = web_dir.resolve() / name
-        if _is_reparse_or_symlink(cand) or not cand.is_file():
-            return None
-        try:
-            return cand.read_bytes()
-        except OSError:
-            return None
+        return self._read_inventory_asset(name)
 
     def _handle_web_asset(self, name: str) -> None:
         web_dir = self.server.web_dir
@@ -3216,8 +3224,51 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        except EngineBusyError as exc:
+            self._send_openai_error(409, str(exc), "engine_busy")
+            return
         except EngineError as exc:
             self._send_openai_error(503, "engine unavailable during model switch", "server_error", code=self._safe_engine_error_code(exc))
+            return
+        self._send_json(200, out)
+
+    def _handle_cuda_sleep_status(self) -> None:
+        if not self.server.config.enable_cuda_sleep:
+            self._send_openai_error(404, "CUDA sleep is disabled", "not_found")
+            return
+        self._send_json(200, self.server.supervisor.sleep_status())
+
+    def _handle_cuda_sleep_post(self) -> None:
+        self._handle_cuda_transition(wake=False)
+
+    def _handle_cuda_wake_post(self) -> None:
+        self._handle_cuda_transition(wake=True)
+
+    def _handle_cuda_transition(self, *, wake: bool) -> None:
+        try:
+            raw = self._read_request_body()
+            if raw and strict_json_loads(raw) != {}:
+                raise BadRequestError("sleep/wake requires an empty body or empty JSON object")
+        except RequestBodyTooLargeError as exc:
+            self._send_openai_error(413, str(exc), "request_too_large")
+            return
+        except (BadRequestError, ValueError) as exc:
+            self._send_openai_error(400, str(exc))
+            return
+        if not self.server.config.enable_cuda_sleep:
+            self._send_openai_error(404, "CUDA sleep is disabled", "not_found")
+            return
+        try:
+            out = self.server.supervisor.cuda_sleep(wake=wake)
+        except EngineBusyError as exc:
+            self._send_openai_error(409, str(exc), "engine_busy")
+            return
+        except EngineError as exc:
+            code = self._safe_engine_error_code(exc)
+            self._send_json(503, {"error": {"message": "CUDA sleep/wake failed; inspect sleep status", "type": "server_error",
+                                           "code": code, "reason": code},
+                                  "sleep": self.server.supervisor.sleep_status()},
+                            extra_headers={"X-Maya-Error-Reason": code})
             return
         self._send_json(200, out)
 
@@ -3232,6 +3283,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             out = self.server.models_controller.unload_model()
+        except EngineBusyError as exc:
+            self._send_openai_error(409, str(exc), "engine_busy")
+            return
         except (ModelsControlError, EngineError):
             self._send_openai_error(500, "failed to unload active model", "server_error")
             return
@@ -3248,6 +3302,9 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             out = self.server.models_controller.load_model()
+        except EngineBusyError as exc:
+            self._send_openai_error(409, str(exc), "engine_busy")
+            return
         except (ModelsControlError, EngineError):
             self._send_openai_error(500, "failed to load model", "server_error")
             return
@@ -6195,14 +6252,14 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         model_loaded = bool(sup.loaded and running)
         rl_state = self.server.get_reload_state()
         reloading = bool(rl_state and rl_state.get("state") in ("waiting", "running"))
-        is_ok = running or (sup.lazy_load and sup.phase == "unloaded")
+        is_ok = (model_loaded if self.server.config.enable_cuda_sleep else running) or (sup.lazy_load and sup.phase == "unloaded")
         # Public /health exposes ONLY minimal readiness + non-secret semver version + optional authenticated instance/release challenge (P1-06 / P0-08).
         from .. import __version__ as _app_ver
 
         snap: dict[str, Any] = {
             "service": "maya",
             "version": str(self.server.config.maya_version or _app_ver or "2.0.4"),
-            "status": "reloading" if reloading else ("ok" if is_ok else str(raw_snap.get("status") or "stopped")),
+            "status": "reloading" if reloading else ("ok" if is_ok else (sup.phase if self.server.config.enable_cuda_sleep else str(raw_snap.get("status") or "stopped"))),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
             "loaded": bool(sup.loaded),
@@ -7764,9 +7821,22 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
                     job.append("[DONE]")
                 finally:
                     job.finish()
+                    if self.server.config.enable_cuda_sleep:
+                        self.server.supervisor.admission_gate.release()
 
-            worker = threading.Thread(target=_run_resumable_job, name=f"maya-stream-{job.job_id}", daemon=True)
-            worker.start()
+            if self.server.config.enable_cuda_sleep and not self.server.supervisor.admission_gate.try_admit():
+                job.finish()
+                self._send_openai_error(409, "engine changing state", "engine_busy")
+                return
+            try:
+                worker = threading.Thread(target=_run_resumable_job, name=f"maya-stream-{job.job_id}", daemon=True)
+                worker.start()
+            except Exception:
+                if self.server.config.enable_cuda_sleep:
+                    self.server.supervisor.admission_gate.release()
+                job.finish()
+                self._send_openai_error(503, "failed to start resumable worker", "server_error")
+                return
 
             self._begin_chunked_sse(extra_headers={"X-Maya-Job-Id": job.job_id})
             try:
@@ -8835,6 +8905,7 @@ class MayaHTTPServer(ThreadingHTTPServer):
             self.engine,
             initial_spec=eff_initial_spec,
             lazy_load=bool(self.config.lazy_load),
+            enable_cuda_sleep=bool(self.config.enable_cuda_sleep),
             active_request_count=lambda: len(self.live_tracker.snapshot()["live"]["requests"]),
             on_commit=_on_supervisor_commit,
         )
@@ -9585,6 +9656,7 @@ def create_server(
     production: bool = True,
     explicit_cli_context: int | None = None,
     lazy_load: bool = False,
+    enable_cuda_sleep: bool = False,
     mcp_config_path: str | Path | None = None,
     mcp_config: Any = None,
     instance_token: str | None = None,
@@ -9623,6 +9695,7 @@ def create_server(
         production=production,
         explicit_cli_context=explicit_cli_context,
         lazy_load=lazy_load,
+        enable_cuda_sleep=enable_cuda_sleep,
         mcp_config_path=mcp_config_path,
         mcp_config=mcp_config,
         instance_token=instance_token,
