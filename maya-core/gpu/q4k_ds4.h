@@ -1546,8 +1546,38 @@ Q4_DEV void q4k_ds4_index_score_mma_s8_body(const q4_item & it, unsigned char * 
         uint4 *      dk4    = reinterpret_cast<uint4 *>(Ks + (size_t) r * LD + (size_t) (hf * 64));
         if (p < a.n_keys && p < max_k) {
             const uint8_t * const row = reinterpret_cast<const uint8_t *>(a.x3) + (size_t) p * stride;
-            const uint4 * const   sr4 = reinterpret_cast<const uint4 *>(row + (size_t) (hf * 64));
-            dk4[0] = sr4[0]; dk4[1] = sr4[1]; dk4[2] = sr4[2]; dk4[3] = sr4[3];
+            const uint8_t * const src = row + (size_t) (hf * 64);
+
+            // Packed INT8 key rows have a 132-byte stride.
+            // uint4 loads require 16-byte alignment.
+            if (((uintptr_t) src & 15u) == 0u) {
+                const uint4 * const sr4 =
+                    reinterpret_cast<const uint4 *>(src);
+
+                dk4[0] = sr4[0];
+                dk4[1] = sr4[1];
+                dk4[2] = sr4[2];
+                dk4[3] = sr4[3];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t v[4];
+
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        asm volatile(
+                            "ld.global.u32 %0, [%1];"
+                            : "=r"(v[k])
+                            : "l"(src + j * 16 + k * 4)
+                            : "memory"
+                        );
+                    }
+
+                    dk4[j] = make_uint4(
+                        v[0], v[1], v[2], v[3]
+                    );
+                }
+            }
             if (hf == 0) {
                 const uint16_t sf16 = (uint16_t) row[128] | ((uint16_t) row[129] << 8);
                 ks_sc[r]            = q4_f16_to_f32(sf16);
