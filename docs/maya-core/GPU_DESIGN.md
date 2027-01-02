@@ -1,3 +1,4 @@
+<!-- Spec: docs/maya-core/spec/backend-table.md -->
 # Project Maya - qwen4moe: GPU design (CUDA, HIP, SYCL)
 
 The design every GPU kernel of maya-core follows: the backends, every kernel with its signature, launch shape,
@@ -689,6 +690,9 @@ struct q4a_mm {
   micro-tile of outputs, so each output's 16 chains and their order are exactly the GEMV's, and the final combine is
   `q4_sum16`. LDS 2 × 64 × 16·(Lr + 1)·4 bytes ≤ 2 × 33.8 KB, so for Lr = 32 the round is split in two halves of 8
   segments (the chain order does not change). About 25 % of FP32 peak (LDS-bound).
+- Pascal, more than 32 columns or grouped, Q8_0, IQ3_S and BF16: `q4k_gemm_p4` (`gpu/q4k_gemm_p4.h`), the same chains
+  and the same combine, so the same bits. A thread owns whole outputs of a larger tile and runs their 16 chains one
+  after another in the order `q4_sum16` consumes them; each weight is decoded once a tile.
 - Class B against `q4k_gemv` column by column (a token's result does not depend on T or on its place in the batch),
   so P(1e-6) against `matmul` follows.
 - Fast paths (repeatable off), F(2e-3) with F16 inputs, F(1e-2) with BF16 or int8:
