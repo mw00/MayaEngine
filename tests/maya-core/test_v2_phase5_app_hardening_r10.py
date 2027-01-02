@@ -2129,6 +2129,32 @@ class TestPhase5AppHardeningR10(unittest.TestCase):
     # 20. P2 A28: Shared WHEEL header + entry-point parser (ZIP vs unpacked parity)
     # ------------------------------------------------------------------
 
+    def test_required_inventory_covers_calibration_and_preview(self) -> None:
+        required = (
+            "install/calibration.py",
+            "web/preview-frame.html",
+            "web/preview-frame.js",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wheel = _build_valid_wheel(root / "complete.whl")
+            with zipfile.ZipFile(wheel) as zf:
+                self.assertTrue(validate_wheel_zip(zf, label="inventory wheel", expected_version=VERSION)["ok"])
+                entries = {name: zf.read(name) for name in zf.namelist()}
+            for rel in required:
+                member = f"maya_app/{rel}"
+                with self.subTest(member=member):
+                    self.assertIn(member, entries)
+                    broken = root / "missing.whl"
+                    with zipfile.ZipFile(broken, "w") as zf:
+                        for name, raw in entries.items():
+                            if name != member:
+                                zf.writestr(name, raw)
+                    with zipfile.ZipFile(broken) as zf:
+                        result = validate_wheel_zip(zf, label="inventory wheel", expected_version=VERSION)
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(any(member in err for err in result["errors"]), result)
+
     def test_20_p2_a28_shared_wheel_header_and_entry_points_zip_vs_unpacked(self) -> None:
         with tempfile.TemporaryDirectory(prefix="maya-r10-a28-") as td:
             root = Path(td)

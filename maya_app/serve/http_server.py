@@ -2939,19 +2939,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         """Read allowlisted preview-frame asset safely without symlinks."""
         if name not in _PREVIEW_FRAME_ASSETS:
             return None
-        data = self._read_inventory_asset(name)
-        if data is not None:
-            return data
-        web_dir = self.server.web_dir
-        if web_dir is None or _is_reparse_or_symlink(web_dir):
-            return None
-        cand = web_dir.resolve() / name
-        if _is_reparse_or_symlink(cand) or not cand.is_file():
-            return None
-        try:
-            return cand.read_bytes()
-        except OSError:
-            return None
+        return self._read_inventory_asset(name)
 
     def _handle_web_asset(self, name: str) -> None:
         web_dir = self.server.web_dir
