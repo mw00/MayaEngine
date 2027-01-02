@@ -170,6 +170,19 @@ class TestV205WebUIV1ParitySweep(unittest.TestCase):
         self.assertIn("mayaPreviewHtml", pf_js)
         self.assertIn("srcdoc", pf_js)
 
+    def test_preview_assets_fail_closed_when_inventory_verification_fails(self) -> None:
+        for name in ("preview-frame.html", "preview-frame.js"):
+            with self.subTest(name=name):
+                self.assertIn(name, self.server.web_asset_inventory)
+                with patch.dict(self.server._web_asset_hashes, {name: "0" * 64}):
+                    status, _, _ = self._req("GET", f"/web/{name}", headers={})
+                    self.assertEqual(status, 404)
+                inventory = dict(self.server.web_asset_inventory)
+                inventory.pop(name)
+                with patch.object(self.server, "web_asset_inventory", inventory):
+                    status, _, _ = self._req("GET", f"/web/{name}", headers={})
+                    self.assertEqual(status, 404)
+
     def test_cookie_max_age_and_stream_ttl(self) -> None:
         self.assertIn("Max-Age=86400", self.session_cookie_hdr)
         self.assertGreaterEqual(self.server.session_manager._owner_ttl_s, 86400.0)
