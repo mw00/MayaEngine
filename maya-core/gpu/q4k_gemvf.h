@@ -89,8 +89,9 @@ Q4_DEV q4f_w4 q4f_ld16(const void * p) {
 
 // Loads of global data that no one writes during the launch. Pascal caches them in L1 only as __ldg: a plain 4-byte
 // load with a block's stride fetches 32 bytes from L2 for every 4 it uses.
+// Measured on sm_61 only, so sm_60 keeps plain loads.
 template <class V> Q4_DEV V q4f_ldc(const V * p) {
-#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
     return __ldg(p);
 #else
     return *p;
@@ -98,7 +99,7 @@ template <class V> Q4_DEV V q4f_ldc(const V * p) {
 }
 
 Q4_DEV q4f_w4 q4f_ldc16(const void * p) {
-#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
     const uint4 u = __ldg((const uint4 *) p);
     return {{u.x, u.y, u.z, u.w}};
 #else

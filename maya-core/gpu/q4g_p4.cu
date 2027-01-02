@@ -47,10 +47,12 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_hc_mix4_entry(co
 template <int P, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_gemv_p4_nt, 8) q4g_p4_gemv_q8_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c,
                                                                         const q4a_mm d, int s0, int s1, int s2) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610  // sm_60 never runs this (q4g_p4_cur_dev)
     const q4_item it;
     const int     bx = (int) it.bx();
     const bool    lo = bx < s1;
     q4k_gemv_p4_q8<P, TC>(it, lo ? (bx < s0 ? a : b) : (bx < s2 ? c : d), lo ? (bx < s0 ? 0 : s0) : (bx < s2 ? s1 : s2));
+#endif
 }
 
 template <uint32_t TYPE, int RM, int PN, int K>

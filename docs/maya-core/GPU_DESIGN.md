@@ -683,7 +683,7 @@ struct q4a_mm {
   |x| of the block of x_i. Goal (Step 9): 70 % of DRAM bandwidth; the canonical path 50 %.
 
 Pascal (sm_6x) does not cache plain global loads in L1, so a 4-byte load at a block's stride costs a 32-byte fetch. Its
-decode kernels read x with `__ldg` (`q4f_ldc`), and Q8_0 matrices on 16-byte boundaries take `q4k_gemv_p4_q8`
+decode kernels read x with `__ldg` (`q4f_ldc`, sm_61 only), and Q8_0 matrices on 16-byte boundaries take `q4k_gemv_p4_q8`
 (`gpu/q4k_gemv_p4.h`), which stages whole rows in shared memory and keeps `q4k_gemvf_direct_q8_r2`'s bits.
 
 ### 4.3 GEMM, T > 8 (`gpu/q4k_gemm.h`, fast paths in vendor files)
