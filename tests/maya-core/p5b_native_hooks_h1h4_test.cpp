@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Spec: docs/maya-core/SPEC.md, docs/maya-core/spec/packs.md, docs/maya-core/spec/modules.md
+// Spec: docs/maya-core/spec/modules.md, docs/maya-core/spec/packs.md, docs/maya-core/SPEC.md
 // Project Maya - Phase 5B Native Hooks H1..H4 and C1 comprehensive unit & adversarial tests.
 
 #include "q4_cal.h"
@@ -8977,7 +8977,7 @@ void test_r6_all_20_finding_controls() {
             auto ldr = maya::draft::DSparkXs2Loader::load_verified(v);
             const auto sum = maya::draft::probe_external_drafter_verified(v, nullptr);
             require(ldr && sum.kind == maya::draft::ExternalDrafterKind::DSparkXs2 &&
-                    sum.n_layers == 2u && sum.max_draft_tokens == 5u && sum.n_tensors == 1u,
+                    sum.n_layers == 2u && sum.max_draft_tokens == 6u && sum.n_tensors == 1u,
                     "R6/P1-01: DSparkXs2Loader::load_verified + probe_external_drafter_verified work through pinned handles");
 
             // ACTUALLY replace dspark-xs2.bin on disk BEFORE read_f32()!

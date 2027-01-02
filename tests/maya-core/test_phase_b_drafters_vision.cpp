@@ -165,7 +165,8 @@ void test_dspark_xs2_loader() {
 
     const auto sum = maya::draft::probe_external_drafter(bin_p.string());
     require(sum.kind == maya::draft::ExternalDrafterKind::DSparkXs2, "probe detects DSparkXs2");
-    require(sum.max_draft_tokens == 5, "max_draft_tokens == 5");
+    // Full-layer DSpark XS2 (num_layers > 0) reports block_size as max draft tokens.
+    require(sum.max_draft_tokens == 6, "max_draft_tokens == 6");
     require(sum.has_confidence_head, "confidence head detected");
 
     // Confidence + cumulative cutoff check
