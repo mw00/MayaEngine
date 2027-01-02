@@ -16,6 +16,7 @@
 #include "q4_check.h"
 #include "q4_exl3_load.h"
 #include "q4_fitq.h"
+#include "q4_fitq2.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_os.h"
@@ -2216,8 +2217,67 @@ ProductionIdentityResult verify_production_model_identity(const q4::gguf_model_f
     return res;
 }
 
+namespace {
+
+// FITQ 2.0 weights are read and checked, but no engine path runs them yet.
+std::string fitq2_refusal(const std::string &path) {
+    return path + ": FITQ 2.0 weights (fitq_manifest.json): this version can inspect them (--inspect) but not run them";
+}
+
+inspect_result inspect_fitq2_folder(const std::string &path) {
+    const auto f = q4::fitq2_folder::open(path);
+    inspect_result r;
+    r.format = "fitq2";
+    r.architecture = f.model_type().empty() ? "unknown" : f.model_type();
+    uint64_t bytes = 0;
+    for (const auto &s : f.shards()) {
+        inspect_file_entry e;
+        e.path = s.file;
+        e.size = s.bytes;
+        e.has_size = true;
+        e.first_shard = r.files.empty();
+        bytes += s.bytes;
+        r.files.push_back(std::move(e));
+    }
+    // how many tensors hold which code, and the bits a weight of those that hold weights
+    uint64_t weights = 0, weight_bytes = 0;
+    for (const auto &rec : f.records()) {
+        std::string type = rec.dtype;
+        switch (rec.kind) {
+            case q4::fitq_kind::packed:
+            case q4::fitq_kind::packedrow: type = q4::fitq2_code_spec(rec.code)->name; break;
+            case q4::fitq_kind::plain8: type = "plain8"; break;
+            case q4::fitq_kind::int8row: type = "int8row"; break;
+            case q4::fitq_kind::signs: continue;
+            default: break;
+        }
+        ++r.tensor_types[type];
+        if (rec.kind == q4::fitq_kind::packed || rec.kind == q4::fitq_kind::plain8) {
+            weights += static_cast<uint64_t>(rec.shape[0]) * static_cast<uint64_t>(rec.shape[1]);
+            weight_bytes += rec.nbytes();
+        }
+    }
+    std::ostringstream bpw;
+    bpw << std::fixed << std::setprecision(2) << (weights != 0 ? 8.0 * double(weight_bytes) / double(weights) : 0.0);
+    std::string features;
+    for (const auto &name : f.required_features()) features += (features.empty() ? "" : ",") + name;
+    r.metadata["fitq.version"] = f.snapshot();
+    r.metadata["fitq.weights_sha256"] = f.weights_sha256();
+    r.metadata["fitq.activation_block"] = std::to_string(f.a8_block());
+    r.metadata["fitq.matrix_bits_per_weight"] = bpw.str();
+    r.metadata["fitq.tensors"] = std::to_string(f.records().size());
+    r.metadata["fitq.bytes"] = std::to_string(bytes);
+    if (!features.empty()) r.metadata["fitq.required_features"] = features;
+    r.module.error = fitq2_refusal(path);
+    return r;
+}
+
+}  // namespace
+
 std::string resolve_model_input_path(const std::string &path) {
     if (path.empty()) throw std::runtime_error("empty model path");
+    std::string fitq2_dir;
+    if (q4::fitq2_resolve_folder(path, fitq2_dir)) throw std::runtime_error(fitq2_refusal(path));
     std::string fp, dp;
     if (q4::fitq_resolve_path(path, fp, dp)) {
         return path;
@@ -2381,6 +2441,8 @@ inspect_result inspect_model(const std::string &path,
                              const std::string &ple_path,
                              const std::vector<std::string> &available_backends,
                              const std::string &modules_dir) {
+    std::string fitq2_dir;
+    if (q4::fitq2_resolve_folder(path, fitq2_dir)) return inspect_fitq2_folder(path);
     const std::string resolved = resolve_model_input_path(path);
     std::string fp, dp, ed;
     if (q4::fitq_resolve_path(resolved, fp, dp) || q4::exl3_safetensors_resolve_dir(resolved, ed)) {

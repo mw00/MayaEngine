@@ -7964,6 +7964,10 @@ class InstallManager:
                 raise ModelImportError(f"FITQ model identity failed validation for {root}: {exc}") from exc
             format_identities.append(("fitq", dict(fitq_id_meta), fam_f))
 
+        if any((root / str(rec["path"])).with_name("fitq_manifest.json").is_file() for rec in safetensors_files):
+            raise ModelImportError(
+                f"{root} holds FITQ 2.0 weights (fitq_manifest.json), which this version cannot run"
+            )
         if safetensors_files:
             discovered_st_paths = [root / str(rec["path"]) for rec in safetensors_files]
             st_id_meta = _reg.inspect_safetensors_files_identity(discovered_st_paths)

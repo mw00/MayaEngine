@@ -1,4 +1,5 @@
 <!-- Project Maya - qwen4moe -->
+<!-- Spec: docs/maya-core/spec/fitq2.md -->
 
 # qwen4moe: Qwen4-35B-A3B in FITQ
 
@@ -32,6 +33,9 @@ model list and the Models page show it first, and it is pre-selected wherever yo
 | On the GPU when it all fits | 18.7 GB (the token embedding stays in RAM) |
 | Without the routed experts | 2.6 GB (what a small card keeps; the experts then sit in RAM) |
 | n-gram table | 10.6 GB, read in place from the file on the host, never copied to a GPU |
+
+**FITQ 2.0 is not run yet.** Folders with `fitq_manifest.json` and safetensors shards are FITQ 2.0. `maya-core --inspect <folder>`
+checks one and lists its codes, but no model starts from it ([format notes](spec/fitq2.md)).
 
 ## How to get it
 
