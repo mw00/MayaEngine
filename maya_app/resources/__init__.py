@@ -1,3 +1,4 @@
+# Spec: docs/maya-core/spec/grammar.md
 # SPDX-License-Identifier: MIT
 # Spec: docs/maya-core/spec/packs.md
 """Installed package resource resolution and verification for MayaEngine (P1-D3)."""
@@ -50,6 +51,7 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     "install/__init__.py",
     "install/_hf_catalog.py",
     "install/bootstrap.py",
+    "install/calibration.py",
     "install/catalog.py",
     "install/crypto.py",
     "install/downloader.py",
@@ -64,6 +66,7 @@ REQUIRED_APP_PYTHON_MODULES: Tuple[str, ...] = (
     # Spec: docs/maya-core/spec/web-ui.md
     "serve/attach.py",
     "serve/engine_process.py",
+    "serve/grammar.py",
     "serve/http_server.py",
     "serve/loop_guard.py",
     "serve/mcp.py",
@@ -99,6 +102,8 @@ REQUIRED_WEB_RESOURCES: Tuple[str, ...] = (
     "lib.js",
     "md.js",
     "preact.js",
+    "preview-frame.html",
+    "preview-frame.js",
     "state.js",
     "ui.js",
     "chats.js",
