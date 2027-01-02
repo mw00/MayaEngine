@@ -52,6 +52,17 @@ These are opt-in and off by default, so the default answers and VRAM layout stay
 | `MAYA_Q4_GPU_GLM53_MLA_F16_ACC` | `0`, `1` | With the previous switch on: accumulate each tensor-core QK/PV product in FP16 instead of FP32. It shifts rounding slightly (the 64-head tile scales Q by a smaller power of two to keep products in range); the default is FP32 accumulation. |
 | `MAYA_Q4_GPU_GLM53_COMPACT_SCRATCH` | `0`, `1` | GPU backend: keep the GLM-5.3-Flash attention and FFN scratch in one arena. KDA and MLA attention layouts overlay each other because layers alternate, and FFN/MoE scratch reuses the attention arena after attention finishes. Attention scratch and FFN scratch are dead together for one layer; the arena is sized to the largest layout. `0` keeps the separate per-buffer allocations. Same answers; only peak scratch VRAM changes. |
 
+### SYCL single-token Q6_K decode
+
+| Switch | Values (default first) | What it does |
+|---|---|---|
+| `MAYA_SYCL_Q6_K_4ROWS` | `0`, `1` | Set to `1` before starting the engine to reuse one activation vector across four dense Q6_K output rows per SG16 subgroup. |
+
+The optional path requires standard 210-byte blocks, two-byte-aligned weights
+and an output row count divisible by four. Indexed, grouped, expert-table and
+multi-token products use the existing implementation. The layout on disk and
+in VRAM is unchanged.
+
 For existing installs, see [migration and recovery](LEGACY_MODELS.md). The
 [v1.2.48 settings reference](https://github.com/mw00/MayaEngine/blob/v1.2.48/docs/SETTINGS.md)
 documents the old engine-specific variables.

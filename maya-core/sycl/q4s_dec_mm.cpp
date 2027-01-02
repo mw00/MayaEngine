@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_dec_mm.cpp - SYCL launchers for coalesced T = 1..8 exact FP32 dense decode GEMVs and fused
@@ -6,6 +8,11 @@
 #include "q4s_dec_mm.h"
 #include "q4s_dec_helpers.h"
 #include "q4s_xmx_info.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 
 using q4g_stream_t = void *;
 
@@ -29,6 +36,7 @@ template <int RPB, int TC> class q4s_k_dec_q4k_multi_sg16;
 template <int RPB, int TC> class q4s_k_dec_q5k_sg16;
 template <int RPB, int TC> class q4s_k_dec_q5k_multi_sg16;
 template <int RPB, int TC> class q4s_k_dec_q6k_sg16;
+class q4s_k_dec_q6k_four_rows;
 template <int RPB, int TC> class q4s_k_dec_q6k_multi_sg16;
 template <int RPB, int TC> class q4s_k_dec_q8_0_row_sg16;
 template <int RPB, int TC> class q4s_k_dec_q8_0_multi_sg16;
@@ -633,6 +641,91 @@ inline void q4s_dec_bf16_sg16_body(const q4_item & it, const q4a_mm & a, int bx0
         }
     }
 }
+
+namespace q6_four_rows {
+
+inline bool enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("MAYA_SYCL_Q6_K_4ROWS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+template <class T, int N> using Vec = T __attribute__((ext_vector_type(N)));
+template <class T>
+inline T fetch(const void * p) {
+    T v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// A Q6_K block spans 210 bytes, so even a naturally aligned GGUF alternates
+// between 0 and 2 mod 4. Use 16-bit accesses and combine the two halves.
+inline uint32_t pair16(const uint8_t * p) {
+#if defined(__cpp_lib_assume_aligned)
+    p = std::assume_aligned<2>(p);  // checked by fits(), all offsets are even
+#endif
+    return uint32_t(fetch<uint16_t>(p)) | (uint32_t(fetch<uint16_t>(p + 2)) << 16);
+}
+
+inline uint32_t codes6(uint32_t low, uint32_t high, int ls, int hs) {
+    const uint32_t z = ((low >> ls) & 0x0f0f0f0fu) | (((high >> hs) & 0x03030303u) << 4);
+    // Subtract 32 independently in each byte, without a cross-byte borrow.
+    return (z + 0x60606060u) ^ 0x80808080u;
+}
+
+inline void q6_rows(const q4_item & it, const q4a_mm & a) {
+    constexpr int R = 4;
+    const size_t first = (size_t(it.bx()) * (it.nt() / 16) + it.tid() / 16) * R;
+    if (first >= size_t(a.w.n_out)) return;
+    const int lane = it.tid() & 15;
+    const int lo = (lane / 8) * 64 + (lane % 4) * 16;
+    const int hi = 128 + (lane / 8) * 32 + (lane % 2) * 16;
+    const int ls = ((lane / 4) % 2) * 4, hs = ((lane / 2) % 4) * 2;
+    const int nb = a.w.n_in / 256;
+    float acc[R] = {};
+    // Reuse x across rows. Within a row keep q4s_dec_q6k_sg16_body's
+    // 16-value FP32 chain, then the ordered block FMAs and subgroup sum.
+    Q4_UNROLL_N(1)
+    for (int k = 0; k < nb; ++k) {
+        const auto x = fetch<Vec<float, 16>>(a.x + k * 256 + lane * 16);
+        Q4_UNROLL
+        for (int j = 0; j < R; ++j) {
+            const uint8_t * b = a.w.data + ((first + j) * nb + k) * 210;
+            const float ds = q4_f16_to_f32(fetch<uint16_t>(b + 208)) * float(int8_t(b[192 + lane]));
+            Vec<uint32_t, 4> packed;
+            Q4_UNROLL
+            for (int t = 0; t < 4; ++t) {
+                packed[t] = codes6(pair16(b + lo + 4 * t), pair16(b + hi + 4 * t), ls, hs);
+            }
+            const auto w = sycl::bit_cast<Vec<int8_t, 16>>(packed);
+            float v = float(w[0]) * x[0];
+            Q4_UNROLL
+            for (int i = 1; i < 16; ++i) v = q4_fma(float(w[i]), x[i], v);
+            acc[j] = q4_fma(ds, v, acc[j]);
+        }
+    }
+    Q4_UNROLL
+    for (int j = 0; j < R; ++j) {
+        const float v = sycl::reduce_over_group(it.ndi.get_sub_group(), acc[j], sycl::plus<float>());
+        if (!lane) q4k_mm_store<q4::T_Q6_K>(a, int(first) + j, 0, v);
+    }
+}
+
+inline bool fits(const q4a_mm & a) {
+    return a.T == 1 && a.w.type == q4::T_Q6_K && a.w.data && !a.w.experts && a.x && a.y &&
+           !a.w.expert_stride && !(uintptr_t(a.w.data) & 1u) && !a.cols && !a.tiles && a.w.n_in > 0 &&
+           !(a.w.n_in % 256) && a.w.n_out > 0 && !(a.w.n_out % 4) &&
+           a.w.row_bytes == size_t(a.w.n_in / 256) * 210;
+}
+
+inline void launch(sycl::queue & q, const q4a_mm & a) {
+    q.parallel_for<q4s_k_dec_q6k_four_rows>(q4s_range((size_t(a.w.n_out) + 15) / 16, 1, 1, 64),
+        [=](sycl::nd_item<3> ndi) Q4S_KERNEL(64) { q6_rows(q4_item(ndi), a); });
+}
+
+}  // namespace q6_four_rows
 
 template <int RPB, int TC>
 inline void q4s_dec_q6k_sg16_body(const q4_item & it, const q4a_mm & a, int bx0) {
@@ -1907,6 +2000,10 @@ void q4s_dec_mm(sycl::queue & q, const q4a_mm & a, int n_cu) {
 #endif
     } else if (a.w.type == q4::T_Q6_K) {
 #if Q4_SYCL_SG == 16
+        if (q6_four_rows::enabled() && q6_four_rows::fits(a)) {
+            q6_four_rows::launch(q, a);
+            return;
+        }
         const int    rpb  = q4s_sg16_rpb(a.w.n_out, n_cu);
         const size_t grid = (size_t) ((a.w.n_out + rpb - 1) / rpb);
 #    define Q4S_DQ6K_SG16(TC)                                        \
@@ -2293,6 +2390,10 @@ void q4s_dec_mm_multi(sycl::queue & q, const q4a_mm * a, int n, int n_cu) {
 #endif
     } else if (ty == q4::T_Q6_K) {
 #if Q4_SYCL_SG == 16
+        if (q6_four_rows::enabled() && std::all_of(b, b + n, q6_four_rows::fits)) {
+            for (int i = 0; i < n; ++i) q6_four_rows::launch(q, b[i]);
+            return;
+        }
         const int    rpb  = q4s_sg16_rpb(tot_out, n_cu);
         const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
         const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
@@ -2562,6 +2663,9 @@ void q4s_dec_mm_check(sycl::queue & q) {
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q4k_multi_sg16, "q4s_dec_q4k_multi_sg16")
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q5k_sg16, "q4s_dec_q5k_sg16")
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q5k_multi_sg16, "q4s_dec_q5k_multi_sg16")
+    if (q6_four_rows::enabled()) {
+        q4s_check_kernel<q4s_k_dec_q6k_four_rows>(q, 64, "q4s_dec_q6k_four_rows");
+    }
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q6k_sg16, "q4s_dec_q6k_sg16")
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q6k_multi_sg16, "q4s_dec_q6k_multi_sg16")
     Q4S_DEC_CHK_SG16_ALL(q4s_k_dec_q8_0_row_sg16, "q4s_dec_q8_0_row_sg16")
