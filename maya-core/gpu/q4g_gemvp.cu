@@ -12,6 +12,7 @@
 //
 // A bad set (q4g_mm_multi_supported / q4f_check) throws q4::error before anything is queued.
 //
+#include "q4g_p4.h"
 #include "q4k_gemvp.h"
 
 #include <string>
@@ -229,6 +230,9 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
             const int    tc = q4_gemv_tc(a[0].T);
             const q4a_mm b2 = n == 3 ? a[2] : q4a_mm{};
             if (a[0].w.type == q4::T_Q8_0) {
+                if (q4g_p4_gemv_q8(s, a, n, prec)) {  // Pascal: the same bits from staged weights
+                    return;
+                }
                 int sp2[3] = {0, 0, 0};
                 for (int i = 0; i < n; ++i) sp2[i] = (a[i].w.n_out + 7) / 8;
                 const unsigned grid2 = (unsigned) (sp2[0] + sp2[1] + sp2[2]);

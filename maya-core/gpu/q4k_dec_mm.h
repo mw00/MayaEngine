@@ -57,7 +57,11 @@ Q4_DEV q4f_w4 q4d_ld16_stream(const void * p) {
 
 Q4_DEV void q4d_ld4_xg(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
     if (a16) {
+        #if defined(Q4_GPU_CUDA)
+        const q4f_w4 u = q4f_ldc16(p);
+#else
         const q4f_w4 u = q4d_ld16_g(p);
+#endif
         v0             = q4_as_f32(u.v[0]);
         v1             = q4_as_f32(u.v[1]);
         v2             = q4_as_f32(u.v[2]);

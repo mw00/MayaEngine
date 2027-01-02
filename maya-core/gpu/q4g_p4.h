@@ -39,6 +39,7 @@ inline bool q4g_p4_qsa_score_dec(void *, const q4a_qsa_sel &, int32_t) { return 
 inline bool q4g_p4_argmax_rows(void *, const float *, int32_t, int32_t, void *, int32_t *) { return false; }
 inline bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, float, void *, bool) { return false; }
 inline bool q4g_p4_gemm(void *, const q4a_mm &) { return false; }
+inline bool q4g_p4_gemv_q8(void *, const q4a_mm *, int, int) { return false; }
 
 #else
 
@@ -63,5 +64,7 @@ bool q4g_p4_fitq_mm_bp4(void * s, const q4a_mm & a, float * scratch, uint64_t sc
                         float max_lo_n2, void * ctrl_dev, bool do_argmax);
 // q4g_gemm's result bit for bit, for prompts (gpu/q4k_gemm_p4.h); false: nothing was launched, run the canonical kernel.
 bool q4g_p4_gemm(void * s, const q4a_mm & a);
+// q4k_gemvf_direct_q8_r2's results for 1 to 4 Q8_0 matrices in one launch (gpu/q4k_gemv_p4.h); false as above.
+bool q4g_p4_gemv_q8(void * s, const q4a_mm * a, int n, int prec);
 
 #endif

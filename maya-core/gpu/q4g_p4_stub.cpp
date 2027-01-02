@@ -62,3 +62,7 @@ bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, floa
 bool q4g_p4_gemm(void *, const q4a_mm &) {
     return false;
 }
+
+bool q4g_p4_gemv_q8(void *, const q4a_mm *, int, int) {
+    return false;
+}
