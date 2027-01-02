@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import codecs
+import heapq
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -107,10 +108,16 @@ def _parse_merges(merges: Sequence[tuple[str, str] | Sequence[str] | str]) -> di
     return ranks
 
 
+# A word of more symbols than this is merged by _apply_bpe_ranks_long.
+_LONG_WORD_SYMBOLS = 256
+
+
 def _apply_bpe_ranks(symbols: list[str], merge_ranks: Mapping[tuple[str, str], int]) -> list[str]:
     """Iteratively merge the lowest-rank adjacent pair in `symbols` until convergence."""
     if len(symbols) <= 1 or not merge_ranks:
         return symbols
+    if len(symbols) > _LONG_WORD_SYMBOLS:
+        return _apply_bpe_ranks_long(symbols, merge_ranks)
     word = list(symbols)
     while len(word) > 1:
         best_rank: int | None = None
@@ -136,6 +143,48 @@ def _apply_bpe_ranks(symbols: list[str], merge_ranks: Mapping[tuple[str, str], i
                 i += 1
         word = merged
     return word
+
+
+def _apply_bpe_ranks_long(symbols: list[str], merge_ranks: Mapping[tuple[str, str], int]) -> list[str]:
+    """The same rounds as `_apply_bpe_ranks`, for a long word: no round looks at the whole word again.
+
+    A round takes the lowest rank present and merges all its pairs from left to right. The places of the pairs are
+    kept by rank, so a round visits its own pairs only, and a merge adds the two pairs it creates. A place whose pair
+    is gone, because a neighbour was merged first, is skipped.
+    """
+    word: list[str | None] = list(symbols)
+    end = len(word)
+    left = list(range(-1, end - 1))
+    right = list(range(1, end + 1))
+    places: dict[int, list[int]] = {}
+    waiting: list[int] = []  # the ranks in `places`, lowest first
+
+    def add(i: int, j: int) -> None:
+        rank = merge_ranks.get((word[i], word[j]))
+        if rank is None:
+            return
+        if rank not in places:
+            places[rank] = []
+            heapq.heappush(waiting, rank)
+        places[rank].append(i)
+
+    for i in range(end - 1):
+        add(i, i + 1)
+    while waiting:
+        rank = heapq.heappop(waiting)
+        for i in sorted(places.pop(rank)):
+            j = right[i]
+            if word[i] is None or j >= end or merge_ranks.get((word[i], word[j])) != rank:
+                continue
+            word[i] += word[j]
+            word[j] = None
+            right[i] = after = right[j]
+            if after < end:
+                left[after] = i
+                add(i, after)
+            if left[i] >= 0:
+                add(left[i], i)
+    return [symbol for symbol in word if symbol is not None]
 
 
 @dataclass(frozen=True)
