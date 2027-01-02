@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_p4.cu - Dedicated Pascal (sm_61..69) CUDA compilation unit.
@@ -13,6 +14,8 @@
 #include "q4k_f32_p4.h"
 #include "q4k_fitq_p4_gemm.h"
 #include "q4k_fitq_rot_a8.h"
+#include "q4k_gemm_p4.h"
+#include "q4k_gemv_p4.h"
 #include "q4k_head_p4.h"
 #include "q4k_i8g128_p4.h"
 #include "q4k_qsa_p4.h"
@@ -38,6 +41,44 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_gemm_entry(const
 __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_hc_mix4_entry(const q4a_i8g128_imma_hc_mix4 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_i8g128_p4_hc_mix4<q4k_i8_p4_nt>(q4_item(), lds, a);
+}
+
+// Blocks [0, s0) are a's rows, [s0, s1) b's, [s1, s2) c's, the rest d's.
+template <int P, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_gemv_p4_nt, 8) q4g_p4_gemv_q8_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c,
+                                                                        const q4a_mm d, int s0, int s1, int s2) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610  // sm_60 never runs this (q4g_p4_cur_dev)
+    const q4_item it;
+    const int     bx = (int) it.bx();
+    const bool    lo = bx < s1;
+    q4k_gemv_p4_q8<P, TC>(it, lo ? (bx < s0 ? a : b) : (bx < s2 ? c : d), lo ? (bx < s0 ? 0 : s0) : (bx < s2 ? s1 : s2));
+#endif
+}
+
+template <uint32_t TYPE, int RM, int PN, int K>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_gemm_p4_nt, 2) q4g_p4_gemm_entry(const q4a_mm a, int min_c, int max_c) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemm_p4<TYPE, RM, PN, K>(q4_item(), lds, a, min_c, max_c);
+}
+
+template <uint32_t TYPE, int RM, int PN, int K>
+void q4g_p4_gemm_launch(q4g_stream_t s, const q4a_mm & a, int min_c, int max_c) {
+    auto *         k  = &q4g_p4_gemm_entry<TYPE, RM, PN, K>;
+    const unsigned gy = a.tiles != nullptr ? (unsigned) (a.n_tiles * (4 / PN)) : (unsigned) ((a.T + 16 * PN - 1) / (16 * PN));
+    Q4_LAUNCH(k, dim3((unsigned) ((a.w.n_out + 16 * RM - 1) / (16 * RM)), gy), dim3((unsigned) q4k_gemm_p4_nt),
+              (q4k_gemm_p4_lds<TYPE, RM, PN, K>()), s, a, min_c, max_c);
+}
+
+// Grouped: most experts have few tokens, so the tiles of up to 32 columns take a narrower body than the rest.
+template <uint32_t TYPE> void q4g_p4_gemm_t(q4g_stream_t s, const q4a_mm & a) {
+    if (a.tiles != nullptr) {
+        q4g_p4_gemm_launch<TYPE, 4, 2, 32>(s, a, 1, 32);
+        q4g_p4_gemm_launch<TYPE, 4, 4, 32>(s, a, 33, 64);
+    } else if (a.T > 64) {
+        q4g_p4_gemm_launch<TYPE, 8, 8, 16>(s, a, 0, 0);
+    } else {
+        q4g_p4_gemm_launch<TYPE, 8, 4, 16>(s, a, 0, 0);
+    }
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_attn_p4_nt, 2) q4g_p4_attn_pf_entry(const q4a_attn a) {
@@ -919,5 +960,69 @@ bool q4g_p4_fitq_mm_bp4(void * stream_vp, const q4a_mm & a, float * scratch, uin
             Q4G_CHECK(cudaGetLastError());
         }
     }
+    return true;
+}
+
+bool q4g_p4_gemm(void * stream_vp, const q4a_mm & a) {
+    // below 33 tokens the canonical kernel's smaller tiles are as fast or faster (measured on a Tesla P40)
+    if ((a.tiles == nullptr && a.T <= 32) || a.w.n_in < 512 || (a.w.n_in & 31) != 0 || (a.ldx & 3) != 0 ||
+        ((uintptr_t) a.x & 15u) != 0u || ((uintptr_t) a.w.data & 1u) != 0u || (a.w.row_bytes & 1u) != 0u ||
+        !q4g_p4_cur_dev()) {
+        return false;
+    }
+    const q4g_stream_t s = static_cast<q4g_stream_t>(stream_vp);
+    switch (a.w.type) {
+        case q4::T_Q8_0:
+            q4g_p4_gemm_t<q4::T_Q8_0>(s, a);
+            break;
+        case q4::T_IQ3_S:
+            q4g_p4_gemm_t<q4::T_IQ3_S>(s, a);
+            break;
+        case q4::T_BF16:
+            q4g_p4_gemm_t<q4::T_BF16>(s, a);
+            break;
+        default:
+            return false;
+    }
+    Q4G_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool q4g_p4_gemv_q8(void * stream_vp, const q4a_mm * a, int n, int prec) {
+    if (n < 1 || n > 4 || (prec != 1 && prec != 2) || !q4g_p4_cur_dev()) {
+        return false;
+    }
+    int end[4] = {0, 0, 0, 0}, blocks = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i < n) {
+            const q4a_mm & m = a[i];
+            if (m.w.type != q4::T_Q8_0 || m.w.experts != nullptr || m.T != a[0].T || m.T < 1 || m.T > 8 ||
+                m.w.n_in < 512 || (m.w.n_in & 511) != 0 || ((uintptr_t) m.w.data & 15u) != 0u ||
+                (m.w.row_bytes & 15u) != 0u || ((uintptr_t) m.x & 15u) != 0u || (m.ldx & 3) != 0) {
+                return false;
+            }
+            blocks += (m.w.n_out + 3) / 4;
+        }
+        end[i] = blocks;
+    }
+    if (blocks == 0) {
+        return true;
+    }
+    const q4g_stream_t s  = static_cast<q4g_stream_t>(stream_vp);
+    const int          tc = q4_gemv_tc(a[0].T);
+    const q4a_mm       z{};
+    void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
+    if (tc == 1) {
+        k = prec == 2 ? &q4g_p4_gemv_q8_entry<2, 1> : &q4g_p4_gemv_q8_entry<1, 1>;
+    } else if (tc == 2) {
+        k = prec == 2 ? &q4g_p4_gemv_q8_entry<2, 2> : &q4g_p4_gemv_q8_entry<1, 2>;
+    } else if (tc == 4) {
+        k = prec == 2 ? &q4g_p4_gemv_q8_entry<2, 4> : &q4g_p4_gemv_q8_entry<1, 4>;
+    } else {
+        k = prec == 2 ? &q4g_p4_gemv_q8_entry<2, 8> : &q4g_p4_gemv_q8_entry<1, 8>;
+    }
+    Q4_LAUNCH(k, dim3((unsigned) blocks), dim3((unsigned) q4k_gemv_p4_nt), 0u, s, a[0], n > 1 ? a[1] : z,
+              n > 2 ? a[2] : z, n > 3 ? a[3] : z, end[0], end[1], end[2]);
+    Q4G_CHECK(cudaGetLastError());
     return true;
 }

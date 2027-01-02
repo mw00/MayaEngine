@@ -87,6 +87,26 @@ Q4_DEV q4f_w4 q4f_ld16(const void * p) {
 #endif
 }
 
+// Loads of global data that no one writes during the launch. Pascal caches them in L1 only as __ldg: a plain 4-byte
+// load with a block's stride fetches 32 bytes from L2 for every 4 it uses.
+// Measured on sm_61 only, so sm_60 keeps plain loads.
+template <class V> Q4_DEV V q4f_ldc(const V * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+Q4_DEV q4f_w4 q4f_ldc16(const void * p) {
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+    const uint4 u = __ldg((const uint4 *) p);
+    return {{u.x, u.y, u.z, u.w}};
+#else
+    return q4f_ld16(p);
+#endif
+}
+
 Q4_DEV void q4f_st16(void * p, const q4f_w4 & w) {
 #if defined(Q4_GPU_SYCL)
     struct alignas(16) S {
@@ -1623,21 +1643,21 @@ Q4_DEV void q4k_gemvf_direct_q8_r2(const q4_item & it, const q4a_mm & a, int bx0
 
     auto load_q8_even = [](const uint8_t * blk, int (&c)[8], float (&sc)[1]) {
         const uint32_t * const p = (const uint32_t *) blk;
-        uint32_t prev = p[0];
+        uint32_t prev = q4f_ldc(p);
         sc[0] = q4_f16_to_f32((uint16_t) (prev & 0xffffu));
         Q4_UNROLL
         for (int m = 0; m < 8; ++m) {
-            const uint32_t cur = p[m + 1];
+            const uint32_t cur = q4f_ldc(p + m + 1);
             c[m] = (int) ((prev >> 16) | (cur << 16));
             prev = cur;
         }
     };
     auto load_q8_odd = [](const uint8_t * blk, int (&c)[8], float (&sc)[1]) {
-        sc[0] = q4_f16_to_f32(*(const uint16_t *) blk);
+        sc[0] = q4_f16_to_f32(q4f_ldc((const uint16_t *) blk));
         const uint32_t * const p = (const uint32_t *) (blk + 2);
         Q4_UNROLL
         for (int m = 0; m < 8; ++m) {
-            c[m] = (int) p[m];
+            c[m] = (int) q4f_ldc(p + m);
         }
     };
 
@@ -1660,9 +1680,9 @@ Q4_DEV void q4k_gemvf_direct_q8_r2(const q4_item & it, const q4a_mm & a, int bx0
         for (int t = 0; t < TC; ++t) {
             if (TC == 1 || t < a.T) {
                 const int * const q = (const int *) xrs[t] + 8 * P * u;
-                const float       d = dss[t][u];
-                const q4f_w4      qh0 = q4f_ld16(q);
-                const q4f_w4      qh1 = q4f_ld16(q + 4);
+                const float       d = q4f_ldc(dss[t] + u);
+                const q4f_w4      qh0 = q4f_ldc16(q);
+                const q4f_w4      qh1 = q4f_ldc16(q + 4);
                 const int         qh[8] = {(int) qh0.v[0], (int) qh0.v[1], (int) qh0.v[2], (int) qh0.v[3],
                                            (int) qh1.v[0], (int) qh1.v[1], (int) qh1.v[2], (int) qh1.v[3]};
                 int ih0 = 0, ih1 = 0;
@@ -1672,8 +1692,8 @@ Q4_DEV void q4k_gemvf_direct_q8_r2(const q4_item & it, const q4a_mm & a, int bx0
                     if (has_r1) ih1 = q4_dp4a(c1[m], qh[m], ih1);
                 }
                 if constexpr (P == 2) {
-                    const q4f_w4 ql0 = q4f_ld16(q + 8);
-                    const q4f_w4 ql1 = q4f_ld16(q + 12);
+                    const q4f_w4 ql0 = q4f_ldc16(q + 8);
+                    const q4f_w4 ql1 = q4f_ldc16(q + 12);
                     const int    ql[8] = {(int) ql0.v[0], (int) ql0.v[1], (int) ql0.v[2], (int) ql0.v[3],
                                           (int) ql1.v[0], (int) ql1.v[1], (int) ql1.v[2], (int) ql1.v[3]};
                     int il0 = 0, il1 = 0;
@@ -1782,8 +1802,11 @@ Q4_DEV void q4k_gemvf_q8_p1_w32(const q4_item & it, const q4a_mm & a, int bx0 = 
         for (int t = 0; t < TC; ++t) {
             if (TC == 1 || t < a.T) {
                 const float * const xr = a.x + (int64_t) q4k_mm_col(a, t) * a.ldx;
-                const int * const   q  = (const int *) xr + 8 * u;
-                const float         d  = xr[xoff + u];
+                const q4f_w4        qa = q4f_ldc16((const int *) xr + 8 * u);
+                const q4f_w4        qb = q4f_ldc16((const int *) xr + 8 * u + 4);
+                const int           q[8] = {(int) qa.v[0], (int) qa.v[1], (int) qa.v[2], (int) qa.v[3],
+                                            (int) qb.v[0], (int) qb.v[1], (int) qb.v[2], (int) qb.v[3]};
+                const float         d  = q4f_ldc(xr + xoff + u);
                 int id = 0;
                 if (is_odd) {
                     Q4_UNROLL

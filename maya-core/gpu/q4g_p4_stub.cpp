@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // gpu/q4g_p4_stub.cpp - No-op stubs for builds without CUDA sm_6x architectures (sm_70..120, HIP).
@@ -55,5 +56,13 @@ bool q4g_p4_argmax_rows(void *, const float *, int32_t, int32_t, void *, int32_t
 }
 
 bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, float, void *, bool) {
+    return false;
+}
+
+bool q4g_p4_gemm(void *, const q4a_mm &) {
+    return false;
+}
+
+bool q4g_p4_gemv_q8(void *, const q4a_mm *, int, int) {
     return false;
 }

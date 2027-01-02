@@ -1,3 +1,4 @@
+<!-- Spec: docs/maya-core/spec/backend-table.md -->
 # Project Maya - qwen4moe: GPU design (CUDA, HIP, SYCL)
 
 The design every GPU kernel of maya-core follows: the backends, every kernel with its signature, launch shape,
@@ -681,6 +682,10 @@ struct q4a_mm {
   RDNA3+ `sudot4`; portable fallback). Bar: `|y − y_canon| ≤ 2^-7·Σ_i |w_i|·m_b(i) + 1e-6·Σ|w_i x_i|`, m_b the max
   |x| of the block of x_i. Goal (Step 9): 70 % of DRAM bandwidth; the canonical path 50 %.
 
+Pascal (sm_6x) does not cache plain global loads in L1, so a 4-byte load at a block's stride costs a 32-byte fetch. Its
+decode kernels read x with `__ldg` (`q4f_ldc`, sm_61 only), and Q8_0 matrices on 16-byte boundaries take `q4k_gemv_p4_q8`
+(`gpu/q4k_gemv_p4.h`), which stages whole rows in shared memory and keeps `q4k_gemvf_direct_q8_r2`'s bits.
+
 ### 4.3 GEMM, T > 8 (`gpu/q4k_gemm.h`, fast paths in vendor files)
 
 - Canonical `q4k_gemm<NT = 256, TYPE>`: tile 64 rows × 64 columns per work-group, grid `(⌈n_out/64⌉, ⌈T/64⌉)`. Per
@@ -689,6 +694,9 @@ struct q4a_mm {
   micro-tile of outputs, so each output's 16 chains and their order are exactly the GEMV's, and the final combine is
   `q4_sum16`. LDS 2 × 64 × 16·(Lr + 1)·4 bytes ≤ 2 × 33.8 KB, so for Lr = 32 the round is split in two halves of 8
   segments (the chain order does not change). About 25 % of FP32 peak (LDS-bound).
+- Pascal, more than 32 columns or grouped, Q8_0, IQ3_S and BF16: `q4k_gemm_p4` (`gpu/q4k_gemm_p4.h`), the same chains
+  and the same combine, so the same bits. A thread owns whole outputs of a larger tile and runs their 16 chains one
+  after another in the order `q4_sum16` consumes them; each weight is decoded once a tile.
 - Class B against `q4k_gemv` column by column (a token's result does not depend on T or on its place in the batch),
   so P(1e-6) against `matmul` follows.
 - Fast paths (repeatable off), F(2e-3) with F16 inputs, F(1e-2) with BF16 or int8:

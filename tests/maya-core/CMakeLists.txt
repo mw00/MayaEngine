@@ -1053,6 +1053,34 @@ if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
 endif()
 
 if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
+  add_executable(q4_test_gemm_width "${CMAKE_CURRENT_LIST_DIR}/cuda_gemm_width_test.cpp")
+  target_link_libraries(q4_test_gemm_width PRIVATE q4_gpu q4_core)
+  target_include_directories(q4_test_gemm_width PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(NOT MSVC)
+    target_compile_options(q4_test_gemm_width PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_test_gemm_width COMMAND q4_test_gemm_width)
+  set_tests_properties(q4_test_gemm_width PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
+  add_executable(q4_test_q8_gemv_align "${CMAKE_CURRENT_LIST_DIR}/cuda_q8_gemv_align_test.cpp")
+  target_link_libraries(q4_test_q8_gemv_align PRIVATE q4_gpu q4_core)
+  target_include_directories(q4_test_q8_gemv_align PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/src/loader"
+    "${CMAKE_CURRENT_LIST_DIR}/../../maya-core/include/maya")
+  if(NOT MSVC)
+    target_compile_options(q4_test_q8_gemv_align PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  add_test(NAME q4_test_q8_gemv_align COMMAND q4_test_q8_gemv_align)
+  set_tests_properties(q4_test_q8_gemv_align PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu AND TARGET q4_core)
   add_executable(q4_test_tc_prefill_parity "${CMAKE_CURRENT_LIST_DIR}/cuda_tc_prefill_parity_test.cpp")
   target_link_libraries(q4_test_tc_prefill_parity PRIVATE q4_gpu q4_core)
   target_include_directories(q4_test_tc_prefill_parity PRIVATE
