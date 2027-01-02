@@ -3610,7 +3610,13 @@ struct serve_session::impl {
         if (pc == nullptr) {
             throw error(strf("serve: the prompt's plan does not cover input %lld", (long long) off));
         }
-        const int64_t base_chunk = std::max<int64_t>(1, opt.prefill_chunk);
+        int64_t base_chunk = std::max<int64_t>(1, opt.prefill_chunk);
+        const auto *nc = base_chunk > 2048 && pc->tokens ? &be.info() : nullptr;
+        const bool nc_slices = nc && nc->nc_microbatch;
+        if (nc_slices) {
+            base_chunk = nc->experts_ram || nc->experts_disk
+                             ? 2048 : maya::policy::nc_prefill_chunk(base_chunk, off, active_busy_slots() > 1);
+        }
         const int64_t cur_chunk =
             (s.eff_prefill_chunk > 0) ? std::min<int64_t>(base_chunk, s.eff_prefill_chunk) : base_chunk;
         const int64_t chunk = std::min<int64_t>(cur_chunk, std::min(total - s.off, pc->at + pc->n - off));
@@ -3618,7 +3624,16 @@ struct serve_session::impl {
         append_options ao;
         ao.logits     = logits_mode::last;
         ao.logits_out = &s.logits;
-        ao.chunk      = chunk;
+        // Keep the configured limit on a short final piece so it can reuse the smaller stage scratch.
+        ao.chunk      = nc_slices ? cur_chunk : chunk;
+        if (nc_slices && chunk > 2048) {
+            // A late eviction can turn this append into slow sequential steps. Yield between them.
+            ao.progress = [&](int64_t done, int64_t n) {
+                if (done == n) return true;
+                const auto &current = be.info();
+                return !current.experts_ram && !current.experts_disk;
+            };
+        }
         ao.cvec                = s.cvec_on;
         ao.ablate              = s.ablate_on;
         ao.allow_prefix_attach = !(opt.no_reuse || s.r.cold);

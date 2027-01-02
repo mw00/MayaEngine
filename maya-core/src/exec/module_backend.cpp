@@ -1739,6 +1739,12 @@ public:
         info_.mtp = gpu_ ? gpu_->has_mtp()
                          : (h_stage ? h_stage->has_mtp()
                                     : (cpu_dfly2_ != nullptr || cpu_dspark_xs2_ != nullptr));
+        if (bundle_.info.module_id == "nemochonk" && stages_.size() == 4 && !nc_tp_active_ &&
+            supports_stage_prefill_slice_ && !lm_head_on_lead_ && !info_.mtp && !opt.repeatable &&
+            info_.name == "cuda" && info_.kv_type == "q8") {
+            const char *value = std::getenv("MAYA_NC_MICROBATCH");
+            info_.nc_microbatch = value && std::strcmp(value, "1024") == 0;
+        }
         if (opt.require_mtp && !info_.mtp) {
             throw q4::error(opt.model_path + ": --require-mtp was requested, but module " + bundle_.info.module_id +
                             " has no usable MTP block");
@@ -2308,6 +2314,8 @@ public:
                                                             : (glm53_large_vram ? 512 : 128))
                                         : 512;
         int64_t step_cap = opt.chunk > 0 ? std::min<int64_t>(opt.chunk, 4096) : default_cap;
+        const bool nc_slices = info_.nc_microbatch && !want_all && opt.chunk > 2048;
+        if (nc_slices) step_cap = opt.chunk;
         if (bundle_.info.module_id == "ds4") {
             uint32_t ds4_exl3_cap = UINT32_MAX;
             if (gpu_ && gpu_->ds4_has_exl3_experts()) {
@@ -2427,7 +2435,7 @@ public:
                 }
                 arm_cancel_snapshot();
                 int64_t take = want_all ? 1 : std::min<int64_t>(step_cap, in.n - done);
-                uint32_t pipe_chunk = 0u;
+                uint32_t pipe_chunk = nc_slices ? 1024u : 0u;
                 if (!stages_.empty() && stages_.size() == 2u && !want_all && !opt.cancel &&
                     next_snap >= opt.snap_at.size() && !glm53_tp_active_ && !ds4_tp_active_ &&
                     !nc_tp_active_ && !hy4_tp_active_ && !lm_head_on_lead_ &&
@@ -2445,6 +2453,16 @@ public:
                 if (next_snap < opt.snap_at.size()) {
                     const int64_t to_snap = opt.snap_at[next_snap] - (base_len + done);
                     if (to_snap > 0 && to_snap < take) take = to_snap;
+                }
+                if (nc_slices) {
+                    take = maya::policy::nc_prefill_chunk(take, base_len + done, false);
+                    take = maya::policy::nc_prefill_step(done, take);
+                    if (std::any_of(stages_.begin(), stages_.end(), [](const auto &st) {
+                            return st->has_offloaded_experts();
+                        })) {
+                        take = std::min<int64_t>(take, 2048);
+                        pipe_chunk = 0u;
+                    }
                 }
                 const bool is_final = (done + take == in.n);
                 if (!stages_.empty()) {
@@ -2465,8 +2483,14 @@ public:
                     } else {
                         std::vector<float> row;
                         const bool need_row = (want_all && opt.logits_out != nullptr) || (want_last && is_final);
+                        bool nc_retry = false;
                         run_multigpu_step(ubuf.data(), static_cast<uint32_t>(take), /*want_argmax=*/false,
-                                          /*want_logits=*/need_row, nullptr, need_row ? &row : nullptr, pipe_chunk);
+                                          /*want_logits=*/need_row, nullptr, need_row ? &row : nullptr, pipe_chunk,
+                                          (nc_slices && take > 2048) ? &nc_retry : nullptr);
+                        if (nc_retry) {
+                            step_cap = 2048;
+                            continue;
+                        }
                         if (want_all && opt.logits_out) {
                             opt.logits_out->insert(opt.logits_out->end(), row.begin(), row.end());
                             if (opt.argmax_out) {
@@ -4251,7 +4275,8 @@ private:
     }
 
     void run_multigpu_step(const uint32_t *tokens, uint32_t count, bool want_argmax, bool want_logits,
-                           uint32_t *argmax_out, std::vector<float> *logits_out, uint32_t pipeline_chunk = 0u) {
+                           uint32_t *argmax_out, std::vector<float> *logits_out, uint32_t pipeline_chunk = 0u,
+                           bool *nc_retry = nullptr) {
         ensure_cold_uploaded_and_maybe_unmap();
         const uint64_t tp_coord_gen = tp_graph_coord_ ? tp_graph_coord_->generation() : 0u;
         if (ds4_tp_active_) {
@@ -4308,6 +4333,7 @@ private:
         exec_opt.ds4_cand_stage       = ds4_cand_stage_;
         exec_opt.sync_yoco_kv         = true;
         exec_opt.pipeline_chunk       = pipeline_chunk;
+        exec_opt.nc_retry             = nc_retry;
 
         maya::e2e::run_multistage_step(*shared_ops_, raw_stages, stage_devs_, tokens, count, want_argmax, want_logits,
                                        argmax_out, logits_out, exec_opt);

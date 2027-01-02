@@ -35,6 +35,20 @@ and [commands](FLAGS.md).
 
 For tensor parallelism, `MAYA_TP_ALLREDUCE_MODE` defaults to `auto`. With automatic selection, `fp64`, `host-fp64`, `repeatable`, `exact` and `exact-fp64` select an exact host sum even with `MAYA_Q4_GPU_PEER=0` or `off`. Peer-off still blocks direct and copy modes. Exact sums can change the last output tokens.
 
+### NemoChonk prompt prefill
+
+| Switch | Values (default first) | What it does |
+|---|---|---|
+| `MAYA_NC_MICROBATCH` | unset, `1024` | Opt in to pipelining 1,024-token slices across four CUDA layer-split stages with Q8 KV, the LM head on the last stage, MTP off and `--repeatable` off. Requires `--prefill-chunk` above 2,048. Other values leave the default path unchanged. |
+
+For long prompts, try `MAYA_MULTI_GPU_MODE=pipeline MAYA_NC_MICROBATCH=1024` with
+`--prefill-chunk 20480 --kv q8 --drafting off`. Each step processes at most 20,480 tokens,
+8,192 from position 20,480 or while another slot is active, and 4,096 from position 98,304.
+Restore points still split steps. `MAYA_Q4_SNAPSHOT_EVERY=20480` allows longer runs between
+periodic snapshots at the cost of fewer opportunities for partial prefix reuse. If experts
+spill out of VRAM, the engine falls back to steps of at most 2,048 tokens. Changing chunk
+sizes or expert placement can change the last bits of logits and the tokens sampled.
+
 ### Hy4-Flash runtime switches
 
 | Switch | Values (default first) | What it does |

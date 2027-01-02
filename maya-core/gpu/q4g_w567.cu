@@ -555,6 +555,16 @@ template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_entry(const 
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_nc_dsa_attn_body<NT>(q4_item(), lds, a);
 }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// The runtime head width forces the two 8-float accumulators into local memory on sm_70.
+template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_q8_256_entry(q4a_nc a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    a.D = 256;
+    a.KVH = 1;
+    a.kv_fmt = 3;
+    q4k_nc_dsa_attn_body<NT>(q4_item(), lds, a);
+}
+#endif
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
 template <int NT> __global__ void Q4_CUDA_LB(NT, 2) q4k_nc_dsa_attn_split_part_entry(const q4a_nc a) {
     q4k_nc_dsa_attn_split_part_body<NT>(q4_item(), a);
@@ -814,7 +824,7 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
                 break;
             }
 #    if defined(Q4_GPU_CUDA)
-            if (a.slot == 1 && a.KVH == 1 && (a.D == 128 || a.D == 256) && a.sel_idx != nullptr &&
+            if ((a.slot == 1 || a.slot == 2) && a.KVH == 1 && (a.D == 128 || a.D == 256) && a.sel_idx != nullptr &&
                 a.top_k > 0 && a.d_pos == nullptr && a.T >= 1) {
                 static q4g_cuda_cap_cache nc_sp_wmma_cap;
                 if (nc_sp_wmma_cap.query(&q4k_nc_dsa_attn_sparse_wmma_entry<q4k_nc_gdp_nt>, 70, 0u,
@@ -829,6 +839,13 @@ void q4g_nc_ext(q4g_stream_t s, const q4a_nc & a, float * scratch, uint64_t scra
 #endif
             const size_t lds = (((size_t) Q4_RED_FLOATS(q4k_nc_gdp_nt) * sizeof(float) + 15u) & ~(size_t) 15u) +
                                2u * (((size_t) a.D * sizeof(float) + 15u) & ~(size_t) 15u);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (a.slot == 2 && a.D == 256 && a.KVH == 1 && a.kv_fmt == 3 && a.T >= 16) {
+                Q4_LAUNCH((&q4k_nc_q8_256_entry<q4k_nc_gdp_nt>), dim3((unsigned) a.H, (unsigned) a.T),
+                          dim3(q4k_nc_gdp_nt), lds, s, a);
+                break;
+            }
+#endif
             Q4_LAUNCH((&q4k_nc_dsa_attn_entry<q4k_nc_gdp_nt>), dim3((unsigned) a.H, (unsigned) a.T),
                       dim3(q4k_nc_gdp_nt), lds, s, a);
             break;
@@ -1135,6 +1152,9 @@ void q4g_w8_check() {
     q4g_check_kernel(&q4k_nc_dsa_topk_fast_entry<q4k_nc_nt>, q4k_nc_nt, "q4k_nc_dsa_topk_fast<256>");
 #endif
     q4g_check_kernel(&q4k_nc_dsa_attn_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_dsa_attn<128>");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_nc_q8_256_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_q8_256<128>");
+#endif
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_nc_dsa_attn_split_part_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_dsa_attn_split_part<128>");
     q4g_check_kernel(&q4k_nc_dsa_attn_split_reduce_entry<q4k_nc_gdp_nt>, q4k_nc_gdp_nt, "q4k_nc_dsa_attn_split_reduce<128>");

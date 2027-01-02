@@ -10,6 +10,7 @@
 #include "include/maya/side_table.h"
 #include "src/exec/gpu_kv_store.h"
 #include "src/exec/multi_gpu_plan.h"
+#include "src/exec/runtime_policy.h"
 #include "src/exec/step_graph.h"
 
 #include <cmath>
@@ -218,7 +219,33 @@ void test_odirect_offset_reader_and_stager() {
     std::cout << "  PASS  odirect_engram  base_offset + O_DIRECT + dedup(4/6) + side_ram=0 + leaks=0\n";
 }
 
+void test_nc_prefill_slices() {
+    using maya::policy::nc_prefill_chunk;
+    using maya::policy::nc_prefill_step;
+    require(nc_prefill_chunk(32768, 0, false) == 20480, "single reader cap");
+    require(nc_prefill_chunk(20480, 0, true) == 8192, "busy reader cap");
+    require(nc_prefill_chunk(20480, 20480, false) == 8192, "second chunk cap");
+    require(nc_prefill_chunk(20480, 98304, true) == 4096, "long context cap");
+    require(nc_prefill_chunk(3072, 98304, true) == 3072, "respect smaller user chunk");
+    require(nc_prefill_step(2040, 2057) == 8, "restore point must not shift the next boundary");
+    require(nc_prefill_step(2051, 2044) == 2044, "stop at the next restore point");
+    require(nc_prefill_step(4095, 2066) == 1, "one token to the next boundary");
+    require(nc_prefill_step(0, 4097) == 4096, "preserve the one-token decode tail");
+    for (uint32_t n = 1025; n <= 20480; ++n) {
+        const auto offsets = maya::exec::nc_prefill_offsets(n);
+        size_t i = 0;
+        require(offsets.at(i++) == 0, "missing first slice");
+        for (uint32_t start = 0; start < n; start += 2048) {
+            const uint32_t len = std::min(2048u, n - start);
+            if (len >= 64) require(offsets.at(i++) == start + len / 2, "wrong first half");
+            require(offsets.at(i++) == start + len, "wrong chunk boundary");
+        }
+        require(i == offsets.size(), "unexpected extra slice");
+    }
+}
+
 void test_multigpu_layer_split_and_void_graph() {
+    test_nc_prefill_slices();
     using namespace maya::exec;
 
     // 1. Heterogeneous Sun (Halo 135 GiB @ 200 GB/s + XTX 21 GiB @ 900 GB/s) on 72L nemochonk (56 GiB).

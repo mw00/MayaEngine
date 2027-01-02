@@ -544,14 +544,14 @@ public:
 
     // Multi-GPU pipeline & Lead+Helper stage execution helpers (used by module_backend / run_multistage_step).
     void prepare_stage_step(const uint32_t *tokens, uint32_t count, bool bind_tp_finish = false,
-                            bool need_all_logits = false);
+                            bool need_all_logits = false, uint32_t slice = 0);
     void run_stage_t1(uint32_t token, bool want_argmax, bool want_logits, uint32_t *argmax_out,
                       std::vector<float> *logits_out);
     void run_stage_prefill(const uint32_t *tokens, uint32_t count, std::vector<float> *logits_out);
     // Half-chunk ping-pong prefill slice execution (zero internal host sync unless emitting final logits).
     void run_stage_prefill_slice(const uint32_t *tokens, uint32_t count, uint32_t eg_row_offset,
                                  uint32_t eg_total_rows, uint32_t xfer_slot, bool emit_head_logits,
-                                 std::vector<float> *logits_out);
+                                 std::vector<float> *logits_out, bool nc_microbatch = false);
     // Execute output norm + LM head (+ optional argmax) on the stage that holds the LM head
     // (used when lm_head_on_lead=true after the final Helper copies last hidden row back to Lead).
     void run_stage_head(uint32_t count, bool want_argmax, bool want_logits, uint32_t *argmax_out,
@@ -629,6 +629,7 @@ public:
         size_t   ik_bytes    = 0;
     };
     bool is_ds4_real() const;
+    bool is_nc_real() const;
     bool is_glm53_real() const;
     bool has_offloaded_experts() const;
     void *ds4_pre_ptr() const;
@@ -1035,7 +1036,8 @@ struct multi_stage_exec_options {
     bool     lm_head_on_lead      = false; // true when stage 0 (Lead) holds LM head
     int      ds4_cand_stage       = -1;    // stage index owning ds4 candidate source layer
     bool     sync_yoco_kv         = true;  // stage remote YOCO/DS4 KV slices before consumer execution
-    uint32_t pipeline_chunk       = 0u;    // >0: chunk size for 2-stage overlapped multi-chunk prefill
+    uint32_t pipeline_chunk       = 0u;    // GLM two-stage or NemoChonk four-stage prefill
+    bool    *nc_retry             = nullptr; // allow append to retry a smaller step before any stage advances
 };
 
 struct multi_stage_exec_stats {
